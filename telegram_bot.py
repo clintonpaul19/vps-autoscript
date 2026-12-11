@@ -63,6 +63,8 @@ PASSWORD_PROTOS = ("ssh", "dnstt", "openvpn", "hysteria", "trojan",
                    "shadowsocks")
 QUOTA_PROTOS = ("ssh", "dnstt", "openvpn", "vmess", "vless", "trojan",
                "shadowsocks", "hysteria")
+QUOTA_PROMPT = ("📊 Quota in GB?\n"
+                "<i>e.g. 50 = 50 GB · 0 = unlimited</i>")
 
 COMMANDS = [
     ("menu", "Open the panel"),
@@ -550,12 +552,28 @@ class Panel:
         rows.append([btn("⬅️ Main menu", "menu")])
         return fit(lines), kb(*rows)
 
+    def _quota_lines(self, acct):
+        """GB-first styled quota: headline, coloured bar, remaining.
+        Unlimited keeps its ∞ and exact usage — no invented cap."""
+        mg = self.mg
+        headline, fraction, detail = mg._quota_display(acct)
+        lines = [f"📊 <b>Quota</b>  <b>{esc(headline)}</b>"]
+        if fraction is None:
+            lines.append(f"♾️ <i>{esc(detail)}</i>")
+        else:
+            filled = mg._quota_filled(fraction, 10)
+            square = ("🟥" if fraction >= 0.9
+                      else "🟨" if fraction >= 0.75 else "🟩")
+            lines.append(square * filled + "⬜" * (10 - filled)
+                         + f"  {esc(detail)}")
+        return lines
+
     def _account_line(self, acct):
         mg = self.mg
         status = mg._status_text(acct)
         icon = "🟢" if status == "ACTIVE" else "🔴"
         return (f"{icon} <code>{esc(acct['name'])}</code> · expires "
-                f"{esc(acct['expiry'])} · {esc(mg._quota_text(acct))}"
+                f"{esc(acct['expiry'])} · 📊 {esc(mg._quota_compact(acct))}"
                 + ("" if status == "ACTIVE" else f" · {esc(status)}"))
 
     def list_screen(self, proto, page=0, mode="show"):
@@ -698,10 +716,9 @@ class Panel:
             f"⏰ Expires {esc(mg._expiry_text(acct))}",
         ]
         if proto in QUOTA_PROTOS:
-            lines.append(f"📊 Quota {esc(mg._quota_text(acct))}")
+            lines += self._quota_lines(acct)
         if proto in ("ssh", "dnstt", "openvpn"):
-            lines.append("<i>SSH traffic only (incl. payload/WS/SSL/"
-                         "DNSTT); OpenVPN and SOCKS5 not counted.</i>")
+            lines.append("<i>SSH traffic only; OpenVPN/SOCKS5 excluded.</i>")
         lines.append(f"📌 Status <b>{esc(mg._status_text(acct))}</b>")
         for label, link in links:
             lines += ["", f"<b>{esc(label)}</b>", f"<code>{esc(link)}</code>"]
@@ -954,8 +971,7 @@ class Panel:
                           "<i>Your message is deleted after you send it.</i>"))
         steps.append(("days", "📅 How many days?\n<i>e.g. 30</i>"))
         if proto in QUOTA_PROTOS:
-            steps.append(("quota", "📊 Quota in GB?\n"
-                          "<i>0 = unlimited</i>"))
+            steps.append(("quota", QUOTA_PROMPT))
         label = LIMIT_LABEL.get(proto, "IP limit")
         steps.append(("limit", f"👥 {label.capitalize()}?\n"
                       "<i>0 = unlimited</i>"))
@@ -977,11 +993,11 @@ class Panel:
         proto = flow["proto"]
         if flow["type"] in ("limits", "trial"):
             if flow["type"] == "trial":
-                prompt = "📊 Quota in GB?\n<i>0 = unlimited</i>"
+                prompt = QUOTA_PROMPT
                 title = f"🎁 <b>{esc(TITLES[proto])} trial</b>"
             else:
                 label = LIMIT_LABEL.get(proto, "IP limit")
-                prompt = ("📊 Quota in GB?\n<i>0 = unlimited</i>"
+                prompt = (QUOTA_PROMPT
                           if flow["step"] == 0 else
                           f"👥 {label.capitalize()}?\n<i>0 = unlimited</i>")
                 title = (f"📊 <b>Set quota / limit</b> · "

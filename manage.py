@@ -1568,11 +1568,7 @@ with the username and password you were given.</p>
 
 def account_line(kind, acct):
     bits = [f"{kind:<12} {acct['name']}  expires {acct['expiry']}"]
-    if acct.get("quota_bytes"):
-        bits.append(f"used {format_bytes(acct['used_bytes'])} of "
-                    f"{format_bytes(acct['quota_bytes'])}")
-    elif acct.get("used_bytes"):
-        bits.append(f"used {format_bytes(acct['used_bytes'])}")
+    bits.append(_quota_compact(acct))
     if acct.get("ip_limit"):
         bits.append(f"limit {acct['ip_limit']} "
                     + ("device(s)" if kind == "hysteria"
@@ -1598,13 +1594,92 @@ def _status_text(acct):
     return "EXPIRED" if is_expired(acct) else "ACTIVE"
 
 
+def _gb_num(n):
+    """GB-first number: 2.35, 0.02, and 0.001 rather than a false 0.00
+    for a few MiB of real traffic."""
+    value = (n or 0) / GB
+    return f"{value:.3f}" if 0 < value < 0.01 else f"{value:.2f}"
+
+
+def _gb_total(n):
+    """A quota the seller typed, without trailing zeros: 50, 0.5, 2.35."""
+    return f"{(n or 0) / GB:.3f}".rstrip("0").rstrip(".") or "0"
+
+
+def _percent_text(percent):
+    if 0 < percent < 0.01:
+        return "<0.01%"
+    return (f"{percent:.2f}%" if 0 < percent < 0.1
+            else f"{percent:.1f}%")
+
+
+def _quota_display(acct):
+    """(headline, fraction or None, detail) — the one quota wording both
+    panels share. 0 is unlimited and stays unlimited: no invented cap,
+    no fake percent, just the GB used so far."""
+    used = acct.get("used_bytes", 0) or 0
+    total = acct.get("quota_bytes", 0) or 0
+    if not total:
+        detail = (f"{format_bytes(used)} used · no cap" if used < GB
+                  else "no cap")
+        return f"{_gb_num(used)} GB / ∞ Unlimited", None, detail
+    percent = 100 * used / total
+    remaining = max(0, total - used)
+    detail = (f"{_percent_text(percent)} · "
+              f"{_gb_num(remaining) if remaining else '0'} GB left"
+              + (" · OVER" if used > total
+                 else " · FULL" if used == total else ""))
+    return (f"{_gb_num(used)} GB / {_gb_total(total)} GB",
+            used / total, detail)
+
+
+def _quota_filled(fraction, width):
+    """Bar cells: real traffic always shows a cell, and only a full or
+    over quota shows a full bar."""
+    if not fraction:
+        return 0
+    if fraction >= 1:
+        return width
+    return max(1, min(width - 1, int(round(fraction * width))))
+
+
+def _quota_bar(fraction, width=12):
+    filled = _quota_filled(fraction, width)
+    colour = (_bad if fraction >= 0.9 else _warn if fraction >= 0.75
+              else _good)
+    return colour("█" * filled) + _dim("░" * (width - filled))
+
+
 def _quota_text(acct):
-    if acct.get("quota_bytes"):
-        percent = 100 * acct.get("used_bytes", 0) / acct["quota_bytes"]
-        return (f"{format_bytes(acct.get('used_bytes', 0))} of "
-                f"{format_bytes(acct['quota_bytes'])} ({percent:.1f}%)")
-    return "unlimited" + (f"  ·  used {format_bytes(acct['used_bytes'])}"
-                          if acct.get("used_bytes") else "")
+    headline, fraction, detail = _quota_display(acct)
+    if fraction is None:
+        return f"{headline}  ({detail})"
+    filled = _quota_filled(fraction, 12)
+    return (f"{headline}  " + "█" * filled + "░" * (12 - filled)
+            + f"  {detail}")
+
+
+def _quota_compact(acct):
+    """One short GB-first piece for lists: 2.35/50 GB (4.7%), 0.02 GB / ∞."""
+    used = acct.get("used_bytes", 0) or 0
+    total = acct.get("quota_bytes", 0) or 0
+    if not total:
+        return f"{_gb_num(used)} GB / ∞"
+    return (f"{_gb_num(used)}/{_gb_total(total)} GB "
+            f"({_percent_text(100 * used / total)})")
+
+
+def _quota_card_lines(acct, width):
+    """Styled terminal card lines: GB headline, coloured bar, remaining."""
+    headline, fraction, detail = _quota_display(acct)
+    if fraction is None:
+        return [_head(headline), _dim(f"∞ {detail}")]
+    room = width - 4 - 15
+    bar = _quota_bar(fraction)
+    if room >= 14 + len(detail):
+        return [_head(headline), f"{bar}  {_dim(detail)}"]
+    percent, _, rest = detail.partition(" · ")
+    return [_head(headline), f"{bar}  {_dim(percent)}", _dim(rest)]
 
 
 def _expiry_text(acct):
@@ -1620,6 +1695,12 @@ def _detail_rows(pairs, width):
     for label, value in pairs:
         if value is None:
             rows.append(None)
+            continue
+        if isinstance(value, (list, tuple)):
+            # Preformatted styled lines (the quota bar): wrapping or
+            # repainting them would break their colours.
+            rows.append(f"{_dim(_pad(label, 14))} {value[0]}")
+            rows += [" " * 15 + line for line in value[1:]]
             continue
         room = width - 4 - 15
         pieces = textwrap.wrap(str(value), max(10, room),
@@ -1667,10 +1748,10 @@ def show_xray(state, acct, created=False):
         ("Plain ports", "80 / 8080 / 8880"),
         ("Host / SNI", state["domain"]),
         (None, None),
-        ("Quota", _quota_text(acct)),
         ("IP limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
         ("Expires", _expiry_text(acct)),
+        ("Quota", _quota_card_lines(acct, width)),
         ("Status", _status_text(acct)),
     ]
     title = (f"{names[proto]} ACCOUNT" + (" CREATED" if created else ""))
@@ -1707,7 +1788,7 @@ def show_ssh(state, acct, password=None, created=False):
         ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
         ("Expires", _expiry_text(acct)),
-        ("Quota", _quota_text(acct)),
+        ("Quota", _quota_card_lines(acct, width)),
         ("Status", _status_text(acct)),
     ]
     _print_box("SSH / OPENVPN ACCOUNT" + (" CREATED" if created else ""),
@@ -1720,9 +1801,7 @@ def show_ssh(state, acct, password=None, created=False):
           "Upgrade: websocket[crlf][crlf]")
     print(_dim("  Reserved first paths: /vmess /vless /trojan /ss "
                "/ssh-ws /ovpn-ws."))
-    print(_dim("  SSH quota counts SSH traffic (Dropbear/OpenSSH, incl. "
-               "payload,"))
-    print(_dim("  WS, SSL and DNSTT). OpenVPN and SOCKS5 are not counted."))
+    print(_dim("  SSH traffic only; OpenVPN/SOCKS5 excluded."))
     url = download_url(state)
     if url:
         try:
@@ -1752,10 +1831,10 @@ def show_hysteria(state, acct, created=False):
         ("SNI", f"{domain}  (default; can be changed to any value)"),
         ("Allow insecure", "ON  (insecure=1)"),
         (None, None),
-        ("Quota", _quota_text(acct)),
         ("Device limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
         ("Expires", _expiry_text(acct)),
+        ("Quota", _quota_card_lines(acct, width)),
         ("Status", _status_text(acct)),
     ]
     _print_box("HYSTERIA2 ACCOUNT" + (" CREATED" if created else ""),
@@ -1803,7 +1882,7 @@ def show_dnstt(state, acct, password=None, created=False):
         ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
         ("Expires", _expiry_text(acct)),
-        ("Quota", _quota_text(acct)),
+        ("Quota", _quota_card_lines(acct, width)),
         ("Status", _status_text(acct)),
     ]
     _print_box("DNSTT ACCOUNT" + (" CREATED" if created else ""),
@@ -1863,15 +1942,14 @@ def member_list(state, kind=None):
         painted = (_good(status) if status == "ACTIVE"
                        else _bad(_clip(status, 13)))
         if wide:
-            quota = (f"{_compact_bytes(acct.get('used_bytes', 0))}"
-                     + (f"/{_compact_bytes(acct['quota_bytes'])}"
-                        if acct.get("quota_bytes") else " / ∞"))
+            quota = _clip(_quota_compact(acct), 19)
             lines.append(f"{_accent(_pad(label, 13))}"
                          f"{_head(_pad(_clip(acct['name'], 17), 18))}"
                          f"{acct['expiry']:<12}{quota:<20}{painted}")
         else:
             lines.append(f"{_accent(label)} {_head(acct['name'])}")
-            lines.append(_dim(f"  expires {acct['expiry']} · {status}"))
+            lines.append(_dim(f"  expires {acct['expiry']} · "
+                              f"{_quota_compact(acct)} · {status}"))
     _print_box(title, lines, width)
 
 
@@ -3795,11 +3873,7 @@ def check_limit_report(state, kind=None):
     for acct in state["xray"]:
         if kind and acct["protocol"] != kind:
             continue
-        quota = (f"{format_bytes(acct['used_bytes'])} of "
-                 f"{format_bytes(acct['quota_bytes'])} "
-                 f"({100 * acct['used_bytes'] / acct['quota_bytes']:.1f}%)"
-                 if acct["quota_bytes"] else
-                 f"{format_bytes(acct['used_bytes'])} (no quota)")
+        quota = _quota_text(acct)
         rows.append(f"{acct['protocol']:<12} {acct['name']}  {quota}  "
                     + (f"limit {acct['ip_limit']} IP(s)  "
                        if acct["ip_limit"] else "")
@@ -3809,11 +3883,7 @@ def check_limit_report(state, kind=None):
     if kind in (None, "hysteria") and state.get("hysteria"):
         devices = _hysteria_devices(state)
         for acct in state["hysteria"]:
-            quota = (f"{format_bytes(acct['used_bytes'])} of "
-                     f"{format_bytes(acct['quota_bytes'])} "
-                     f"({100 * acct['used_bytes'] / acct['quota_bytes']:.1f}%)"
-                     if acct["quota_bytes"] else
-                     f"{format_bytes(acct['used_bytes'])} (no quota)")
+            quota = _quota_text(acct)
             rows.append(f"{'hysteria':<12} {acct['name']}  {quota}  "
                         + (f"{devices.get(acct['name'], 0)} device(s)  "
                            if devices is not None else "")
@@ -4916,7 +4986,7 @@ def _create_ssh_account(state, presentation="ssh"):
     password = _ask_password(system_account=True)
     days = _ask_int("days", 30)
     add_ssh(state, name, days, password=password,
-            quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+            quota_gb=_ask_float("quota GB (e.g. 50 = 50 GB, 0 = unlimited)", 0),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0),
             presentation=presentation)
 
@@ -4997,7 +5067,7 @@ def _protocol_menu(state, kind):
             password = _ask_password()
             days = _ask_int("days", 30)
             add_hysteria(state, name, days,
-                         quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+                         quota_gb=_ask_float("quota GB (e.g. 50 = 50 GB, 0 = unlimited)", 0),
                          ip_limit=_ask_int("device limit (0 = unlimited)", 0),
                          password=password)
             return
@@ -5007,19 +5077,19 @@ def _protocol_menu(state, kind):
                     if kind in ("trojan", "shadowsocks") else None)
         days = _ask_int("days", 30)
         add_xray(state, kind, name, days,
-                 quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+                 quota_gb=_ask_float("quota GB (e.g. 50 = 50 GB, 0 = unlimited)", 0),
                  ip_limit=_ask_int("IP limit (0 = unlimited)", 0),
                  password=password)
 
     def make_trial():
         days = _ask_int("days", 1)
         trial(state, kind, days,
-              quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+              quota_gb=_ask_float("quota GB (e.g. 50 = 50 GB, 0 = unlimited)", 0),
               ip_limit=_ask_int(f"{limit_label} (0 = unlimited)", 0))
 
     def limits():
         name = _ask("username")
-        quota = _ask_float_or_none("quota GB")
+        quota = _ask_float_or_none("quota GB (e.g. 50 = 50 GB)")
         limit = _ask_float_or_none(limit_label)
         set_limits(state, kind, name, quota_gb=quota,
                    ip_limit=None if limit is None else int(limit))
@@ -5074,7 +5144,7 @@ def _openvpn_menu(state):
          lambda: _create_ssh_account(state)),
         ("Trial account", "auto name + password", lambda: trial(
             state, "ssh", _ask_int("days", 1),
-            quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+            quota_gb=_ask_float("quota GB (e.g. 50 = 50 GB, 0 = unlimited)", 0),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
         ("Renew account", "", lambda: renew(
             state, "ssh", _ask("username"), _ask_int("extra days", 30))),
@@ -5129,7 +5199,7 @@ def _dnstt_menu(state):
 
     def limits():
         name = _ask("username")
-        quota = _ask_float_or_none("quota GB")
+        quota = _ask_float_or_none("quota GB (e.g. 50 = 50 GB)")
         limit = _ask_float_or_none("session limit")
         set_limits(state, "ssh", name, quota_gb=quota,
                    ip_limit=None if limit is None else int(limit))
@@ -5147,7 +5217,7 @@ def _dnstt_menu(state):
          lambda: _create_ssh_account(state, presentation="dnstt")),
         ("Trial account", "auto name + password", lambda: trial(
             state, "ssh", _ask_int("days", 1),
-            quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+            quota_gb=_ask_float("quota GB (e.g. 50 = 50 GB, 0 = unlimited)", 0),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0),
             presentation="dnstt")),
         ("Renew account", "", lambda: renew(
@@ -5396,7 +5466,7 @@ def build_parser():
     def limits(p, quota=True):
         if quota:
             p.add_argument("--quota-gb", type=float, default=0,
-                           help="traffic quota in GB, 0 = unlimited")
+                           help="traffic quota in GB (e.g. 50 = 50 GB, 0 = unlimited)")
         p.add_argument("--ip-limit", type=int, default=0,
                        help="distinct IPs (SSH: sessions, Hysteria: "
                             "devices), 0 = unlimited")
