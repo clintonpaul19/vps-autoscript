@@ -216,7 +216,7 @@ modprobe tcp_bbr 2>/dev/null || true
     echo 'net.ipv4.tcp_fastopen=3'
     echo 'net.core.somaxconn=8192'
     echo 'fs.file-max=1048576'
-    if sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw bbr; then
+    if sysctl -n net.ipv4.tcp_available_congestion_control | grep -w bbr >/dev/null; then
         echo 'net.core.default_qdisc=fq'
         echo 'net.ipv4.tcp_congestion_control=bbr'
     else
@@ -289,7 +289,7 @@ curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "
 bash "$XRAY_INSTALLER" install
 rm -f "$XRAY_INSTALLER"
 [[ -x /usr/local/bin/xray ]] || die "Xray binary missing after official install"
-/usr/local/bin/xray version | head -1
+/usr/local/bin/xray version | awk 'NR == 1'  # not head: pipefail+SIGPIPE
 
 # The access log the limit enforcer reads lives here, so the directory
 # must be writable by whoever the xray unit actually runs as.
@@ -866,7 +866,7 @@ install -m 600 "$STATE_DIR/pki/ta.key" /etc/openvpn/server/ta.key
 for f in ca.crt server.crt server.key ta.key; do
     [[ -s "/etc/openvpn/server/$f" ]] || die "OpenVPN file $f missing/empty"
 done
-PAM_PLUGIN="$(dpkg -L openvpn | grep 'openvpn-plugin-auth-pam.so$' | head -1)"
+PAM_PLUGIN="$(dpkg -L openvpn | grep 'openvpn-plugin-auth-pam.so$' | awk 'NR == 1')"
 [[ -n "$PAM_PLUGIN" && -e "$PAM_PLUGIN" ]] || die "OpenVPN PAM plugin not found in the distro package"
 
 write_openvpn() {
@@ -1113,7 +1113,7 @@ fi
 systemctl daemon-reload
 systemctl enable --now vps-autoscript-slowdns
 sleep 2
-if ! ss -uln | awk '{print $4}' | grep -qE '[:.]53$'; then
+if ! ss -uln | awk '{print $4}' | grep -E '[:.]53$' >/dev/null; then
     echo "iodined is not listening on 53/udp; see: journalctl -u vps-autoscript-slowdns" >&2
     exit 1
 fi
@@ -1337,7 +1337,7 @@ check_port() {   # proto port [loopback]
     [[ "$proto" == "udp" ]] && flags="-uln"
     pattern="[:.]${port}$"
     [[ "$where" == "loopback" ]] && pattern="^127\\.0\\.0\\.1:${port}$"
-    if ss "$flags" | awk '{print $4}' | grep -qE "$pattern"; then
+    if ss "$flags" | awk '{print $4}' | grep -E "$pattern" >/dev/null; then
         printf '  ok      %s/%s listening%s\n' "$port" "$proto" \
             "${where:+ on loopback}"
     else
