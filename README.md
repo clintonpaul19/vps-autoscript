@@ -36,12 +36,13 @@ Type `menu` after installing. It looks like this (in colour):
 │ SSH 0  VMess 1  VLESS 1  Trojan 1  Shadowsocks 1  Hysteria2 0  Online 0    │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭─ MAIN MENU ────────────────────────────────────────────────────────────────╮
-│  1  SSH  22 · WS · SSL              │  7  DNSTT  DNS tunnel · UDP 53       │
-│  2  VMess  WS · gRPC                │  8  OpenVPN & UDP  1194 · udpgw      │
-│  3  VLESS  WS · gRPC                │  9  All Accounts  online · quota     │
-│  4  Trojan  WS · gRPC               │ 10  System & Tools  ports · cert     │
-│  5  Shadowsocks  WS · 8388          │ 11  Backup & Restore  rclone         │
-│  6  Hysteria2  UDP 53/443 · hopping │ 12  Telegram Bot  panel              │
+│  1  SSH  22 · WS · SSL              │  8  OpenVPN & UDP  1194 · udpgw      │
+│  2  VMess  WS · gRPC                │  9  All Accounts  online · quota     │
+│  3  VLESS  WS · gRPC                │ 10  System & Tools  ports · cert     │
+│  4  Trojan  WS · gRPC               │ 11  Backup & Restore  rclone         │
+│  5  Shadowsocks  WS · 8388          │ 12  Telegram Bot  panel              │
+│  6  Hysteria2  UDP 53/443 · hopping │ 13  Banner Message  SSH welcome      │
+│  7  DNSTT  DNS tunnel · UDP 53      │                                      │
 ├────────────────────────────────────────────────────────────────────────────┤
 │  0  Exit                                                                   │
 ╰────────────────────────────────────────────────────────────────────────────╯
@@ -64,7 +65,10 @@ login, member list, quota and limits, lock, kick, expired accounts.
 - **OpenVPN** — TCP and UDP 1194, with `.ovpn` download links.
 - **UDP gateway** (udpgw) and **SOCKS5**.
 - **Accounts** — you choose the username and password. Quota, IP/device
-  limits, expiry, trial accounts, online users.
+  limits, expiry, trial accounts, online users. SSH GB quota is real:
+  per-session socket traffic, enforced within about a second.
+- **Banner Message** — premium SSH welcome/rules banner by default.
+  View, edit, reset, enable or disable it in the menu or Telegram.
 - **Tools** — backup and restore, change domain, fix cert, speedtest,
   bandwidth, ports, restart, update, uninstall.
 - **Telegram panel** (optional, admins only) — buttons, not commands:
@@ -141,6 +145,8 @@ Hysteria2 on UDP 53 works without these records.
   listening. Amber is partly up, red is down.
 - **Use strong passwords.** SSH is reachable on 443 and 80, so scanners
   will find it. Delete or replace the seeded `admin` Xray accounts.
+- **SSH quota scope.** It counts SSH traffic (Dropbear/OpenSSH, including
+  payload, WS, SSL and DNSTT). OpenVPN and SOCKS5 are not counted.
 - A carrier can still block UDP or check that port 53 is real DNS.
   DNSTT is the route that is actually DNS. It is slow, like all DNS tunnels.
 

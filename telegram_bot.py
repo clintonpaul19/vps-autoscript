@@ -61,7 +61,8 @@ LIMIT_LABEL = {"ssh": "session limit", "dnstt": "session limit",
                "openvpn": "session limit", "hysteria": "device limit"}
 PASSWORD_PROTOS = ("ssh", "dnstt", "openvpn", "hysteria", "trojan",
                    "shadowsocks")
-QUOTA_PROTOS = ("vmess", "vless", "trojan", "shadowsocks", "hysteria")
+QUOTA_PROTOS = ("ssh", "dnstt", "openvpn", "vmess", "vless", "trojan",
+               "shadowsocks", "hysteria")
 
 COMMANDS = [
     ("menu", "Open the panel"),
@@ -72,6 +73,7 @@ COMMANDS = [
     ("ports", "Port table"),
     ("system", "System information"),
     ("backup", "Dated backup on the server"),
+    ("banner", "SSH banner message"),
     ("help", "Typed commands"),
 ]
 
@@ -81,11 +83,12 @@ The buttons do all of this — these are the fallback.
 /menu — the panel
 /status · /online [kind] · /list · /expired
 /ports · /system · /backup
-/addssh &lt;name&gt; &lt;days&gt; [sessions]
+/addssh &lt;name&gt; &lt;days&gt; [sessions] [quota GB]
 /addxray &lt;vmess|vless|trojan|shadowsocks&gt; &lt;name&gt; &lt;days&gt; [quota GB] [IP limit]
 /addhysteria &lt;name&gt; &lt;days&gt; [quota GB] [devices]
 /dnstt — DNSTT status and records
-/trial &lt;kind&gt; [days]
+/banner — SSH banner message
+/trial &lt;kind&gt; [days] [quota GB]
 /delete &lt;kind&gt; &lt;name&gt; — asks to confirm
 /checklogin [kind]
 
@@ -324,7 +327,8 @@ class Panel:
             [btn("📈 Status", "status"), btn("👥 Online", "online")],
             [btn("🗂 All Accounts", "all|0"), btn("⏰ Expired", "expired")],
             [btn("🛠 System", "system"), btn("💾 Backup", "backup")],
-            [btn("🔄 Refresh", "menu")],
+            [btn("📜 Banner Message", "banner"),
+             btn("🔄 Refresh", "menu")],
         ]
         return fit(lines), kb(*rows)
 
@@ -534,7 +538,8 @@ class Panel:
              btn("👥 Check login", f"online|{proto}")],
             [btn("♻️ Renew", f"list|{proto}|0|renew"),
              btn("🗑 Delete", f"list|{proto}|0|delete")],
-            [btn("⏰ Expired", f"expired|{proto}")],
+            [btn("📊 Set quota / limit", f"list|{proto}|0|limits"),
+             btn("⏰ Expired", f"expired|{proto}")],
         ]
         if proto == "dnstt":
             rows.append([btn("📡 Status & records", "dnstt")])
@@ -550,7 +555,7 @@ class Panel:
         status = mg._status_text(acct)
         icon = "🟢" if status == "ACTIVE" else "🔴"
         return (f"{icon} <code>{esc(acct['name'])}</code> · expires "
-                f"{esc(acct['expiry'])}"
+                f"{esc(acct['expiry'])} · {esc(mg._quota_text(acct))}"
                 + ("" if status == "ACTIVE" else f" · {esc(status)}"))
 
     def list_screen(self, proto, page=0, mode="show"):
@@ -561,7 +566,8 @@ class Panel:
         chunk = accounts[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
         verb = {"show": "Tap an account for its card.",
                 "delete": "Tap an account to delete it.",
-                "renew": "Tap an account to renew it."}[mode]
+                "renew": "Tap an account to renew it.",
+                "limits": "Tap an account to set quota / limit."}[mode]
         lines = [f"🗂 <b>{esc(TITLES[proto])} accounts</b>"
                  f" · {len(accounts)}", f"<i>{verb}</i>", ""]
         lines += [self._account_line(a) for a in chunk] or \
@@ -570,6 +576,7 @@ class Panel:
         for acct in chunk:
             target = (f"del|{proto}|{acct['name']}" if mode == "delete"
                       else f"ren|{proto}|{acct['name']}" if mode == "renew"
+                      else f"lim|{proto}|{acct['name']}" if mode == "limits"
                       else f"show|{proto}|{acct['name']}")
             rows.append([btn(f"👤 {acct['name']}", target)])
         nav = []
@@ -684,15 +691,18 @@ class Panel:
                 lines.append(f"⚫ Direct <code>8388 TCP+UDP</code> · "
                              f"<code>{esc(mg.SS_METHOD)}</code>")
             links = mg.links_for(state, acct)
-        lines.append("")
-        if proto in QUOTA_PROTOS:
-            lines.append(f"📊 Quota {esc(mg._quota_text(acct))}")
         lines += [
+            "",
             f"👥 {esc(LIMIT_LABEL.get(proto, 'IP limit').capitalize())}: "
             f"<b>{esc(limit)}</b>",
             f"⏰ Expires {esc(mg._expiry_text(acct))}",
-            f"📌 Status <b>{esc(mg._status_text(acct))}</b>",
         ]
+        if proto in QUOTA_PROTOS:
+            lines.append(f"📊 Quota {esc(mg._quota_text(acct))}")
+        if proto in ("ssh", "dnstt", "openvpn"):
+            lines.append("<i>SSH traffic only (incl. payload/WS/SSL/"
+                         "DNSTT); OpenVPN and SOCKS5 not counted.</i>")
+        lines.append(f"📌 Status <b>{esc(mg._status_text(acct))}</b>")
         for label, link in links:
             lines += ["", f"<b>{esc(label)}</b>", f"<code>{esc(link)}</code>"]
         name = acct["name"]
@@ -810,6 +820,37 @@ class Panel:
         self._quiet(self.mg.dnstt, self.state(), "disable")
         return self.dnstt_screen("✅ DNSTT disabled. Key kept.")
 
+    def banner_screen(self, notice=None):
+        enabled, text = self.mg.read_banner()
+        lines = ["📜 <b>Banner Message</b>",
+                 "<i>Shown by SSH apps when a user connects.</i>"]
+        if notice:
+            lines += ["", notice]
+        lines += ["", "🟢 Enabled" if enabled else "⚪ Disabled",
+                  "", f"<pre>{esc(text.rstrip())}</pre>"]
+        rows = [[btn("⌨️ Edit banner", "banner|edit")],
+                [btn("♻️ Reset to default", "banner|reset")],
+                [btn("⏻ Disable" if enabled else "✅ Enable",
+                     "banner|disable" if enabled else "banner|enable")],
+                [btn("⬅️ Main menu", "menu")]]
+        return fit(lines), kb(*rows)
+
+    def banner_confirm(self, action):
+        label = ("reset it to the vps-autoscript default"
+                 if action == "reset" else "disable it (text is kept)")
+        return (f"📜 <b>Banner Message</b>\n\nReally {label}?",
+                kb([btn("✅ Yes", f"banner|{action}yes")],
+                   [btn("⬅️ Cancel", "banner")]))
+
+    def do_banner(self, action, text=None):
+        self._quiet(self.mg.banner_action, action, text)
+        notices = {"set": "✅ <b>Banner updated.</b> New SSH connections "
+                          "see it at once.",
+                   "reset": "✅ <b>Default banner restored.</b>",
+                   "enable": "✅ <b>Banner enabled.</b>",
+                   "disable": "✅ <b>Banner disabled.</b> Text kept."}
+        return self.banner_screen(notices[action])
+
     def ovpn_files_screen(self):
         state = self.state()
         self._quiet(self.mg.ensure_openvpn_client_files, state)
@@ -845,7 +886,8 @@ class Panel:
             acct = self._quiet(
                 mg.add_ssh, state, data["name"], data["days"],
                 data.get("password"), data.get("limit", 0),
-                presentation="dnstt" if proto == "dnstt" else "ssh")
+                presentation="dnstt" if proto == "dnstt" else "ssh",
+                quota_gb=data.get("quota", 0))
         elif kind == "hysteria":
             acct = self._quiet(mg.add_hysteria, state, data["name"],
                                data["days"], data.get("quota", 0),
@@ -859,7 +901,7 @@ class Panel:
         return self.card(proto, acct, state, data.get("password"),
                          created=True)
 
-    def trial_account(self, proto, days=1):
+    def trial_account(self, proto, days=1, quota=0):
         state = self.state()
         if proto == "dnstt" and not state.get("dnstt", {}).get("enabled"):
             return self.dnstt_setup_prompt()
@@ -874,7 +916,7 @@ class Panel:
             password = "".join(secrets.choice(alphabet) for _ in range(16))
         return self.create_account(proto, {"name": name, "days": days,
                                            "password": password,
-                                           "quota": 0, "limit": 0})
+                                           "quota": quota, "limit": 0})
 
     def delete_confirm(self, proto, name):
         return (f"🗑 <b>Delete {esc(TITLES[proto])} account?</b>\n\n"
@@ -920,7 +962,32 @@ class Panel:
         return flow, self.flow_screen(flow)
 
     def flow_screen(self, flow, error=None):
+        if flow["type"] == "banner_edit":
+            lines = ["📜 <b>Edit banner</b>", ""]
+            if error:
+                lines += [f"🟡 {esc(error)}", ""]
+            lines.append("Send the whole new banner as one message.\n"
+                         "<i>Line breaks are kept. No ANSI colours; "
+                         "4096 bytes max.</i>")
+            return fit(lines), kb([btn("✖️ Cancel", "cancel")])
         proto = flow["proto"]
+        if flow["type"] in ("limits", "trial"):
+            if flow["type"] == "trial":
+                prompt = "📊 Quota in GB?\n<i>0 = unlimited</i>"
+                title = f"🎁 <b>{esc(TITLES[proto])} trial</b>"
+            else:
+                label = LIMIT_LABEL.get(proto, "IP limit")
+                prompt = ("📊 Quota in GB?\n<i>0 = unlimited</i>"
+                          if flow["step"] == 0 else
+                          f"👥 {label.capitalize()}?\n<i>0 = unlimited</i>")
+                title = (f"📊 <b>Set quota / limit</b> · "
+                         f"<code>{esc(flow['name'])}</code>"
+                         f" · step {flow['step'] + 1}/2")
+            lines = [title, ""]
+            if error:
+                lines += [f"🟡 {esc(error)}", ""]
+            lines.append(prompt)
+            return fit(lines), kb([btn("✖️ Cancel", "cancel")])
         if flow["type"] == "dnstt_setup":
             domain, tns = self._dnstt_proposed(self.state())
             prompt = (
@@ -955,8 +1022,35 @@ class Panel:
 
     def advance_flow(self, flow, text):
         """(screen, finished). Validation errors re-ask the same step."""
-        text = (text or "").strip()
+        raw = text or ""
+        text = raw.strip()
+        if flow["type"] == "banner_edit":
+            try:
+                return self.do_banner("set", raw.strip() + "\n"), True
+            except Exception as exc:
+                return self.flow_screen(flow, str(exc)), False
         proto = flow["proto"]
+        if flow["type"] == "trial":
+            try:
+                quota = _number(text, "quota GB", integer=False)
+            except Exception as exc:
+                return self.flow_screen(flow, str(exc)), False
+            return self.trial_account(proto, flow["days"], quota), True
+        if flow["type"] == "limits":
+            try:
+                if flow["step"] == 0:
+                    flow["data"]["quota"] = _number(
+                        text, "quota GB", integer=False)
+                    flow["step"] = 1
+                    return self.flow_screen(flow), False
+                limit = _number(text, "limit")
+            except Exception as exc:
+                return self.flow_screen(flow, str(exc)), False
+            state = self.state()
+            self._quiet(self.mg.set_limits, state, PROTOCOLS[proto][1],
+                        flow["name"], quota_gb=flow["data"]["quota"],
+                        ip_limit=limit)
+            return self.show_screen(proto, flow["name"]), True
         if flow["type"] == "dnstt_setup":
             value = text.strip().lower().rstrip(".")
             if not self.mg.DOMAIN_RE.match(value):
@@ -1029,31 +1123,39 @@ class Panel:
             return self.backup_screen()
         if command == "dnstt":
             return self.dnstt_screen()
+        if command == "banner":
+            return self.banner_screen()
         if command == "trial":
-            if len(args) not in (1, 2):
-                raise ValueError("usage: /trial <kind> [days]")
+            if len(args) not in (1, 2, 3):
+                raise ValueError("usage: /trial <kind> [days] [quota GB]")
             return self.trial_account(
                 _proto(args[0]),
-                _number(args[1], "days", positive=True) if len(args) == 2
-                else 1)
+                _number(args[1], "days", positive=True) if len(args) >= 2
+                else 1,
+                _number(args[2], "quota GB", integer=False)
+                if len(args) == 3 else 0)
         if command == "delete":
             if len(args) != 2:
                 raise ValueError("usage: /delete <kind> <name>")
             return self.delete_confirm(_proto(args[0]), args[1])
         if command == "addssh":
-            if len(args) not in (2, 3):
-                raise ValueError("usage: /addssh <name> <days> [sessions]")
+            if len(args) not in (2, 3, 4):
+                raise ValueError(
+                    "usage: /addssh <name> <days> [sessions] [quota GB]")
             password = "".join(secrets.choice(
                 string.ascii_letters + string.digits) for _ in range(16))
             return self.create_account("ssh", {
                 "name": args[0], "password": password,
                 "days": _number(args[1], "days", positive=True),
-                "limit": _number(args[2], "limit") if len(args) == 3 else 0})
+                "limit": _number(args[2], "limit") if len(args) >= 3 else 0,
+                "quota": _number(args[3], "quota GB", integer=False)
+                if len(args) == 4 else 0})
         if command in ("addxray", "addhysteria"):
             proto = _proto(args[0]) if command == "addxray" and args \
                 else "hysteria"
             rest = args[1:] if command == "addxray" else args
-            if len(rest) not in (2, 3, 4) or proto not in QUOTA_PROTOS:
+            if len(rest) not in (2, 3, 4) or proto in ("ssh", "dnstt",
+                                                        "openvpn"):
                 raise ValueError("usage: /addxray <kind> <name> <days> "
                                  "[quota GB] [limit] · /addhysteria <name> "
                                  "<days> [quota GB] [devices]")
@@ -1103,6 +1205,17 @@ class Panel:
             if sub == "disableyes":
                 return self.do_dnstt_disable(), None, True
             return self.dnstt_screen(), None, False
+        if action == "banner":
+            sub = parts[1] if len(parts) > 1 else None
+            if sub == "edit":
+                flow = {"type": "banner_edit", "proto": None, "step": 0,
+                        "data": {}}
+                return self.flow_screen(flow), flow, False
+            if sub in ("reset", "disable"):
+                return self.banner_confirm(sub), None, False
+            if sub in ("resetyes", "disableyes", "enable"):
+                return self.do_banner(sub.replace("yes", "")), None, True
+            return self.banner_screen(), None, False
         if action == "ovpnfiles":
             return self.ovpn_files_screen(), None, False
         if action == "backup":
@@ -1133,7 +1246,9 @@ class Panel:
             return self.flow_screen(flow), flow, False
         if action == "trial":
             if len(parts) > 2:
-                return self.trial_account(proto, int(parts[2])), None, False
+                flow = {"type": "trial", "proto": proto, "step": 0,
+                        "days": int(parts[2]), "data": {}}
+                return self.flow_screen(flow), flow, False
             screen = (f"🎁 <b>{esc(TITLES[proto])} trial</b>\n\n"
                       "<i>Automatic name and password.</i>\n\nHow long?",
                       kb([btn("1 day", f"trial|{proto}|1"),
@@ -1145,6 +1260,10 @@ class Panel:
             return self.delete_confirm(proto, parts[2]), None, False
         if action == "delyes":
             return self.do_delete(proto, parts[2]), None, False
+        if action == "lim":
+            flow = {"type": "limits", "proto": proto, "name": parts[2],
+                    "step": 0, "data": {}}
+            return self.flow_screen(flow), flow, False
         if action == "ren":
             flow = {"type": "renew", "proto": proto, "name": parts[2],
                     "step": 0, "data": {}}

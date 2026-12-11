@@ -44,6 +44,7 @@ state/config logic can be unit-tested in a temp directory.
 import argparse
 import base64
 import datetime
+import fcntl
 import getpass
 import grp
 import hashlib
@@ -122,6 +123,38 @@ DNSTT_DIR = os.environ.get("VPS_AUTOSCRIPT_DNSTT_DIR", f"{ETC_DIR}/dnstt")
 DNSTT_ENV = os.environ.get("VPS_AUTOSCRIPT_DNSTT_ENV", f"{ETC_DIR}/dnstt.env")
 DNSTT_UNIT = "vps-autoscript-dnstt"
 PAYLOAD_UNIT = "vps-autoscript-ssh-payload"
+BANNER_PATH = os.environ.get("VPS_AUTOSCRIPT_BANNER", f"{ETC_DIR}/banner.txt")
+BANNER_SAVED_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_BANNER_SAVED", f"{ETC_DIR}/banner.saved.txt")
+SSH_ACCOUNTING_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_SSH_ACCOUNTING", f"{ETC_DIR}/ssh-accounting.json")
+# The default SSH connection banner, exactly as install.sh writes it on a
+# fresh install (a rerun never overwrites an operator's own banner; the
+# old one-line default is upgraded). Framed, but kept narrow and free of
+# ANSI colour so phone SSH apps show it cleanly.
+DEFAULT_BANNER = """╔════════════════════════════════════════════╗
+║  ✦ VPS-AUTOSCRIPT  ·  techclin             ║
+║  Premium Tunnel Server                     ║
+╠════════════════════════════════════════════╣
+║  ✓ Welcome — you are connected!            ║
+║                                            ║
+║  SERVER RULES                              ║
+║  ✘ No hacking or cracking                  ║
+║  ✘ No DDoS or port scanning                ║
+║  ✘ No spam, fraud or abuse                 ║
+║  ✘ No illegal activity                     ║
+║  ✘ No sharing / multi-login abuse          ║
+║                                            ║
+║  ⚠ Abuse = account banned without          ║
+║    warning or refund.                      ║
+╠════════════════════════════════════════════╣
+║  💬 Telegram group:                        ║
+║  https://t.me/+KfbiD7eYYME5Y2Y0            ║
+║                                            ║
+║  Enjoy your connection! 🚀                 ║
+╚════════════════════════════════════════════╝
+"""
+OLD_DEFAULT_BANNER = "Authorised tunnel accounts only.\n"
 
 SS_METHOD = "aes-256-gcm"
 # Xray protocols only. Hysteria2 is a separate daemon with its own
@@ -252,6 +285,77 @@ def format_bytes(n):
         if abs(n) < 1024 or unit == "TiB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
         n /= 1024
+
+
+def read_banner():
+    """(enabled, text). Disabled means an empty live file; the text the
+    operator had is kept beside it so enabling restores it."""
+    try:
+        text = open(BANNER_PATH, encoding="utf-8").read()
+    except OSError:
+        text = ""
+    if text.strip():
+        return True, text
+    try:
+        return False, open(BANNER_SAVED_PATH, encoding="utf-8").read()
+    except OSError:
+        return False, DEFAULT_BANNER
+
+
+def _check_banner(text):
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        die("banner must not be empty; use disable instead")
+    if len(text.encode("utf-8")) > 4096:
+        die("banner is too long (4096 bytes max; phone apps truncate more)")
+    if any(ord(c) < 32 and c not in "\n\t" for c in text):
+        die("banner must not contain control characters or ANSI escapes")
+    return text if text.endswith("\n") else text + "\n"
+
+
+def set_banner(text):
+    """Write the live banner. OpenSSH reads it per connection; Dropbear
+    caches it at startup (proven live), so its listener is restarted.
+    The Ubuntu unit stops by pidfile with KillMode=process, so live
+    Dropbear sessions survive."""
+    text = _check_banner(text)
+    atomic_write(BANNER_PATH, text, 0o644)
+    _reload_banner()
+    return text
+
+
+def _reload_banner():
+    if not TEST_MODE and unit_exists("dropbear"):
+        system_run(["systemctl", "restart", "dropbear"], check=False)
+
+
+def banner_action(action, text=None):
+    if action in ("show", "view", "status"):
+        enabled, current = read_banner()
+        print(f"banner {'enabled' if enabled else 'DISABLED'} ({BANNER_PATH})")
+        print(current, end="" if current.endswith("\n") else "\n")
+        return current
+    if action == "reset":
+        set_banner(DEFAULT_BANNER)
+        print("banner reset to the vps-autoscript default")
+        return DEFAULT_BANNER
+    if action == "disable":
+        _enabled, current = read_banner()
+        atomic_write(BANNER_SAVED_PATH, _check_banner(current), 0o644)
+        atomic_write(BANNER_PATH, "", 0o644)
+        _reload_banner()
+        print("banner disabled (text kept; enable restores it)")
+        return ""
+    if action == "enable":
+        _enabled, current = read_banner()
+        set_banner(current or DEFAULT_BANNER)
+        print("banner enabled")
+        return current
+    if action in ("set", "edit"):
+        set_banner(text)
+        print("banner updated; new SSH connections see it at once")
+        return text
+    die("banner action must be show, set, reset, enable or disable")
 
 
 def check_limit(ip_limit):
@@ -1540,6 +1644,7 @@ def show_ssh(state, acct, password=None, created=False):
         ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
         ("Expires", _expiry_text(acct)),
+        ("Quota", _quota_text(acct)),
         ("Status", _status_text(acct)),
     ]
     _print_box("SSH / OPENVPN ACCOUNT" + (" CREATED" if created else ""),
@@ -1552,6 +1657,9 @@ def show_ssh(state, acct, password=None, created=False):
           "Upgrade: websocket[crlf][crlf]")
     print(_dim("  Reserved first paths: /vmess /vless /trojan /ss "
                "/ssh-ws /ovpn-ws."))
+    print(_dim("  SSH quota counts SSH traffic (Dropbear/OpenSSH, incl. "
+               "payload,"))
+    print(_dim("  WS, SSL and DNSTT). OpenVPN and SOCKS5 are not counted."))
     url = download_url(state)
     if url:
         try:
@@ -1632,6 +1740,7 @@ def show_dnstt(state, acct, password=None, created=False):
         ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
         ("Expires", _expiry_text(acct)),
+        ("Quota", _quota_text(acct)),
         ("Status", _status_text(acct)),
     ]
     _print_box("DNSTT ACCOUNT" + (" CREATED" if created else ""),
@@ -1691,8 +1800,7 @@ def member_list(state, kind=None):
         painted = (_good(status) if status == "ACTIVE"
                        else _bad(_clip(status, 13)))
         if wide:
-            quota = ("—" if label == "ssh" else
-                     f"{_compact_bytes(acct.get('used_bytes', 0))}"
+            quota = (f"{_compact_bytes(acct.get('used_bytes', 0))}"
                      + (f"/{_compact_bytes(acct['quota_bytes'])}"
                         if acct.get("quota_bytes") else " / ∞"))
             lines.append(f"{_accent(_pad(label, 13))}"
@@ -1784,7 +1892,7 @@ def add_hysteria(state, name, days, quota_gb=0, ip_limit=0, password=None):
 
 
 def add_ssh(state, name, days, password=None, ip_limit=0,
-            presentation="ssh"):
+            presentation="ssh", quota_gb=0):
     check_name(name)
     if name == "root":
         die("refusing to manage the root account")
@@ -1804,7 +1912,7 @@ def add_ssh(state, name, days, password=None, ip_limit=0,
                 "-G", "vps-tunnel", name])
     system_run(["chpasswd"], input=f"{name}:{password}\n", text=True)
     acct = {"name": name, "expiry": expiry,
-            **new_account_fields(0, ip_limit)}
+            **new_account_fields(quota_gb, ip_limit)}
     state["ssh"].append(acct)
     save_state(state)
     if presentation == "dnstt":
@@ -1825,10 +1933,8 @@ def trial(state, kind, days=1, quota_gb=0, ip_limit=0,
     else:
         die("could not find a free trial name")
     if kind == "ssh":
-        if quota_gb:
-            die("SSH accounts have no byte quota; use --ip-limit instead")
         return add_ssh(state, name, days, ip_limit=ip_limit,
-                       presentation=presentation)
+                       presentation=presentation, quota_gb=quota_gb)
     if kind == "hysteria":
         # Trial: automatic name and password, labelled as such by the
         # menu and printed on the card.
@@ -1871,6 +1977,7 @@ def renew(state, kind, name, days, reset_usage=False):
         # Hysteria counters are read with clear=1 and have no such value.
     if kind == "ssh":
         system_run(["usermod", "-e", acct["expiry"], name], check=False)
+        system_run(["usermod", "-U", name], check=False)
         save_state(state)
         show_ssh(state, acct)
     elif kind == "hysteria":
@@ -1890,9 +1997,6 @@ def set_limits(state, kind, name, quota_gb=None, ip_limit=None):
         die("give --quota-gb and/or --ip-limit (0 means unlimited)")
     acct = find_account(state, kind, name)
     if quota_gb is not None:
-        if kind == "ssh":
-            die("SSH/OpenVPN traffic is not metered per user here, so a byte "
-                "quota would be a lie; set --ip-limit (sessions) instead")
         acct["quota_bytes"] = gb_to_bytes(quota_gb)
     if ip_limit is not None:
         acct["ip_limit"] = check_limit(ip_limit)
@@ -1919,7 +2023,7 @@ def unlock(state, kind, name, reset_usage=False):
     else:
         render_xray(state)
     print(account_line(kind, acct))
-    if (kind != "ssh" and acct.get("quota_bytes")
+    if (acct.get("quota_bytes")
             and acct["used_bytes"] >= acct["quota_bytes"]):
         print("warning: still over quota, so enforce will disable it again; "
               "use unlock --reset-usage or raise the quota")
@@ -2225,6 +2329,149 @@ def _terminate(pid):
         os.kill(pid, signal.SIGTERM)
     except OSError:
         pass
+
+
+# --- SSH traffic quota ---------------------------------------------------
+# Dropbear forwarding children stay root, so uid firewall accounting
+# cannot name the account. The kernel can: each authenticated session
+# process owns exactly one client-facing TCP socket (Dropbear 109/143,
+# OpenSSH 22/2222/2223), and tcp_info reports bytes sent/received on it.
+# Payload, WS, SSH-SSL and DNSTT all land on Dropbear 143, so they are
+# counted too (SSH bytes, not DNS/TLS overhead). Forwarded destination
+# sockets are deliberately ignored, or every byte would count twice.
+# OpenVPN and SOCKS5 share the login but not an SSH socket, so they are
+# NOT counted; the cards and README say so.
+# The 1-second watcher samples counters, keeps per-socket baselines in a
+# small locked file, and adds only deltas to state, so a watcher restart
+# does not recount a live session and a reboot starts clean (the sockets
+# are gone). Bytes moved in the final fraction of a second before a
+# socket closes, and its first second, can be missed; that is the
+# honest price of polling, and it can never double-count.
+SSH_INBOUND_PORTS = {"dropbear": {109, 143}, "sshd": {22, 2222, 2223}}
+
+
+def parse_ssh_socket_counters(text, sessions):
+    """{socket identity: (username, total bytes)} from `ss -teinp`."""
+    by_pid = {}
+    for user, mine in (sessions or {}).items():
+        for pid, start, comm in mine:
+            by_pid[int(pid)] = (user, start, comm)
+    counters, current = {}, None
+    for line in (text or "").splitlines():
+        if "users:((" in line:
+            parts = line.split()
+            current = None
+            # `ss ... state established` drops the State column.
+            if len(parts) < 4:
+                continue
+            local, peer = ((parts[3], parts[4]) if parts[0].isalpha()
+                           and len(parts) > 4 else (parts[2], parts[3]))
+            try:
+                port = int(local.rsplit(":", 1)[1])
+            except (ValueError, IndexError):
+                continue
+            for pid in (int(x) for x in re.findall(r"pid=(\d+)", line)):
+                user, start, comm = by_pid.get(pid, (None, None, None))
+                if user and port in SSH_INBOUND_PORTS.get(comm, ()):
+                    ino = re.search(r"\bino:(\d+)", line)
+                    identity = (f"{comm}:{pid}:{start}:"
+                                + (ino.group(1) if ino
+                                   else f"{local}-{peer}"))
+                    current = (identity, user, line)
+                    break
+            if current and "bytes_sent:" not in line:
+                continue
+        if current:
+            sent = re.search(r"\bbytes_sent:(\d+)", line)
+            received = re.search(r"\bbytes_received:(\d+)", line)
+            if sent and received:
+                counters[current[0]] = (
+                    current[1], int(sent.group(1)) + int(received.group(1)))
+                current = None
+    return counters
+
+
+def ssh_socket_counters(sessions=None, text=None):
+    sessions = ssh_sessions() if sessions is None else sessions
+    if not sessions:
+        return {}
+    if text is None:
+        if TEST_MODE:
+            return {}
+        try:
+            text = subprocess.run(
+                ["ss", "-teinp", "state", "established"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+    return parse_ssh_socket_counters(text, sessions)
+
+
+def _ssh_quota_actions(state, sessions=None):
+    actions = []
+    for acct in state["ssh"]:
+        if (not acct.get("disabled") and acct.get("quota_bytes")
+                and int(acct.get("used_bytes") or 0)
+                >= acct["quota_bytes"]):
+            reason = (f"SSH quota used: "
+                      f"{format_bytes(acct['used_bytes'])} of "
+                      f"{format_bytes(acct['quota_bytes'])}")
+            acct["disabled"] = True
+            acct["disabled_reason"] = reason
+            system_run(["usermod", "-L", acct["name"]], check=False)
+            for pid, _s, _c in (sessions or {}).get(acct["name"], ()):
+                _terminate(pid)
+            actions.append(f"disabled ssh {acct['name']}: {reason}")
+    return actions
+
+
+def account_ssh_traffic(sessions=None, counters=None, state=None):
+    """Sample SSH sockets once; add deltas to used_bytes; enforce quota.
+
+    Returns (state, actions). State is reloaded under the accounting lock
+    (unless one is passed in, as in tests) so concurrent panel edits are
+    not overwritten with a stale copy.
+    """
+    sessions = ssh_sessions() if sessions is None else sessions
+    counters = (ssh_socket_counters(sessions) if counters is None
+                else counters)
+    os.makedirs(os.path.dirname(SSH_ACCOUNTING_PATH) or ".", exist_ok=True)
+    with open(SSH_ACCOUNTING_PATH + ".lock", "a+") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        try:
+            baselines = json.load(open(SSH_ACCOUNTING_PATH))
+            if not isinstance(baselines, dict):
+                baselines = {}
+        except (OSError, ValueError):
+            baselines = {}
+        deltas = {}
+        for identity, (user, total) in counters.items():
+            old = baselines.get(identity)
+            old_total = int(old[1]) if isinstance(old, list) and len(old) == 2 else None
+            if old_total is None:
+                delta = 0               # first sight only sets a baseline:
+                # never recount a session that predates accounting
+            elif total >= old_total:
+                delta = int(total) - old_total
+            else:
+                delta = 0               # counter reset; never go backwards
+            if delta:
+                deltas[user] = deltas.get(user, 0) + delta
+        # Only live sockets keep a baseline: reboot/closed sockets vanish.
+        atomic_write(SSH_ACCOUNTING_PATH,
+                     json.dumps({k: list(v) for k, v in counters.items()},
+                                indent=2) + "\n")
+        state = load_state() if state is None else state
+        changed = False
+        for acct in state["ssh"]:
+            if deltas.get(acct["name"]):
+                acct["used_bytes"] = (int(acct.get("used_bytes") or 0)
+                                      + deltas[acct["name"]])
+                changed = True
+        actions = _ssh_quota_actions(state, sessions)
+        if changed or actions:
+            save_state(state)
+        return state, actions
 
 
 def enforce_ssh(state, sessions=None):
@@ -2556,16 +2803,19 @@ def watch_sessions():
     """Continuous limit watcher for every protocol.
 
     SSH every second (Dropbear has no per-user limit and the username is
-    encrypted until auth, so newest excess sessions die at once).
-    Xray IPs, Hysteria devices, OpenVPN clients and SOCKS5 source IPs
-    every five seconds. Quotas and expiry stay with the 15-second
-    timer, so Hysteria clear=1 traffic is never double-counted here.
+    encrypted until auth, so newest excess sessions die at once), and
+    SSH socket traffic is sampled on the same tick so quotas bite within
+    about a second. Xray IPs, Hysteria devices, OpenVPN clients and
+    SOCKS5 source IPs every five seconds. Xray/Hysteria quotas and expiry
+    stay with the 15-second timer, so Hysteria clear=1 traffic is never
+    double-counted here.
     """
     tick = 0
     while True:
         try:
-            state = load_state()
-            actions = enforce_ssh(state)
+            sessions = ssh_sessions()
+            state, actions = account_ssh_traffic(sessions=sessions)
+            actions += enforce_ssh(state, sessions)
             if tick % 5 == 0:
                 for fn in (enforce_xray_ip_limits, enforce_hysteria_devices,
                            enforce_openvpn, enforce_socks):
@@ -2684,7 +2934,10 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
                             f"hysteria {acct['name']} has {count} devices "
                             f"over a limit of {acct['ip_limit']}, but the "
                             f"stats API would not kick them")
-    actions += enforce_ssh(state, sessions)
+    ssh_actions = _ssh_quota_actions(state, sessions)
+    if ssh_actions:
+        usage_changed = True
+    actions += ssh_actions + enforce_ssh(state, sessions)
     ensure_speed_limit(state)
     if usage_changed or config_changed or hysteria_changed:
         save_state(state)
@@ -3141,6 +3394,7 @@ def backup(state, path=None):
         # key every client holds, so both files travel in this 0600 file.
         "dnstt_keys": {name: text for name in ("server.key", "server.pub")
                        if (text := _read_text(f"{DNSTT_DIR}/{name}"))},
+        "banner": {"enabled": read_banner()[0], "text": read_banner()[1]},
     }
     # 0600 from the first byte (atomic_write chmods before the rename):
     # this file holds every account secret and SSH password hash.
@@ -3241,6 +3495,10 @@ def restore(path):
     if payload.get("download_token"):
         atomic_write(DOWNLOAD_TOKEN_PATH, payload["download_token"] + "\n",
                      0o600)
+    if isinstance(payload.get("banner"), dict) and payload["banner"].get("text"):
+        set_banner(payload["banner"]["text"])
+        if not payload["banner"].get("enabled", True):
+            banner_action("disable")
     save_state(state)
     render_xray(state)
     render_hysteria(state)
@@ -3465,6 +3723,7 @@ def check_limit_report(state, kind=None):
         sessions = ssh_sessions()
         for acct in state["ssh"]:
             rows.append(f"ssh          {acct['name']}  "
+                        f"{_quota_text(acct)}  "
                         f"{len(sessions.get(acct['name'], ()))} session(s)"
                         + (f" of {acct['ip_limit']}" if acct["ip_limit"]
                            else " (no session limit)")
@@ -4594,6 +4853,7 @@ def _create_ssh_account(state, presentation="ssh"):
     password = _ask_password(system_account=True)
     days = _ask_int("days", 30)
     add_ssh(state, name, days, password=password,
+            quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0),
             presentation=presentation)
 
@@ -4691,13 +4951,12 @@ def _protocol_menu(state, kind):
     def make_trial():
         days = _ask_int("days", 1)
         trial(state, kind, days,
-              quota_gb=0 if is_ssh else _ask_float(
-                  "quota GB (0 = unlimited)", 0),
+              quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
               ip_limit=_ask_int(f"{limit_label} (0 = unlimited)", 0))
 
     def limits():
         name = _ask("username")
-        quota = None if is_ssh else _ask_float_or_none("quota GB")
+        quota = _ask_float_or_none("quota GB")
         limit = _ask_float_or_none(limit_label)
         set_limits(state, kind, name, quota_gb=quota,
                    ip_limit=None if limit is None else int(limit))
@@ -4716,7 +4975,7 @@ def _protocol_menu(state, kind):
         ("Member list", "", lambda: member_list(state, kind)),
         ("Show account", "links" if not is_ssh else "details",
          lambda: show_account(state, kind, _ask("username"))),
-        ("Set quota / limit" if not is_ssh else "Set session limit", "",
+        ("Set quota / limit", "",
          limits),
         ("Check quota / limits", "",
          lambda: check_limit_report(state, kind)),
@@ -4752,6 +5011,7 @@ def _openvpn_menu(state):
          lambda: _create_ssh_account(state)),
         ("Trial account", "auto name + password", lambda: trial(
             state, "ssh", _ask_int("days", 1),
+            quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
         ("Renew account", "", lambda: renew(
             state, "ssh", _ask("username"), _ask_int("extra days", 30))),
@@ -4806,8 +5066,9 @@ def _dnstt_menu(state):
 
     def limits():
         name = _ask("username")
+        quota = _ask_float_or_none("quota GB")
         limit = _ask_float_or_none("session limit")
-        set_limits(state, "ssh", name,
+        set_limits(state, "ssh", name, quota_gb=quota,
                    ip_limit=None if limit is None else int(limit))
 
     def setup():
@@ -4823,6 +5084,7 @@ def _dnstt_menu(state):
          lambda: _create_ssh_account(state, presentation="dnstt")),
         ("Trial account", "auto name + password", lambda: trial(
             state, "ssh", _ask_int("days", 1),
+            quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0),
             presentation="dnstt")),
         ("Renew account", "", lambda: renew(
@@ -4834,7 +5096,7 @@ def _dnstt_menu(state):
          lambda: member_list(state, "ssh")),
         ("Show account", "DNSTT card", lambda: show_dnstt(
             state, find_account(state, "ssh", _ask("username")))),
-        ("Set session limit", "", limits),
+        ("Set quota / limit", "", limits),
         ("Check limits", "", lambda: check_limit_report(state, "ssh")),
         ("Lock account", "", lambda: lock(state, "ssh",
                                           _ask("username"))),
@@ -4955,6 +5217,47 @@ def _telegram_menu(state):
              note="admin-only · your own token")
 
 
+def _banner_menu(state):
+    def edit():
+        _enabled, current = read_banner()
+        print(current)
+        print(_dim("  Type the new banner, line by line."))
+        print(_dim("  END on its own line saves, CANCEL keeps the old one."))
+        lines = []
+        while True:
+            line = input("  │ ")
+            if line.strip() == "CANCEL":
+                print("  cancelled")
+                return
+            if line.strip() == "END":
+                break
+            lines.append(line)
+        banner_action("set", "\n".join(lines) + "\n")
+
+    def confirm(action, label):
+        def run():
+            if _ask(f"type YES to {label}").upper() == "YES":
+                banner_action(action)
+            else:
+                print("  cancelled")
+        return run
+
+    entries = [
+        ("View banner", "what SSH apps see",
+         lambda: banner_action("show")),
+        ("Edit banner", "type a new one", edit),
+        ("Reset to default", "vps-autoscript · techclin",
+         confirm("reset", "reset the banner")),
+        ("Enable banner", "", lambda: banner_action("enable")),
+        ("Disable banner", "keeps the text",
+         confirm("disable", "disable the banner")),
+    ]
+    enabled, _text = read_banner()
+    _submenu(state, "BANNER MESSAGE", entries,
+             note="SSH connection message · "
+                  + ("enabled" if enabled else "DISABLED"))
+
+
 def interactive(state):
     menus = [
         ("SSH", "22 · WS · SSL", lambda: _protocol_menu(state, "ssh")),
@@ -4971,6 +5274,8 @@ def interactive(state):
         ("System & Tools", "ports · cert", lambda: _system_menu(state)),
         ("Backup & Restore", "rclone", lambda: _backup_menu(state)),
         ("Telegram Bot", "panel", lambda: _telegram_menu(state)),
+        ("Banner Message", "SSH welcome · rules",
+         lambda: _banner_menu(state)),
     ]
     while True:
         _clear()
@@ -5047,7 +5352,7 @@ def build_parser():
     p = sub.add_parser("show"); p.add_argument("kind"); p.add_argument("name")
     p = sub.add_parser("add-ssh"); p.add_argument("name")
     p.add_argument("days", type=int); p.add_argument("--password")
-    limits(p, quota=False)
+    limits(p)
     p = sub.add_parser("add-xray"); p.add_argument("protocol")
     p.add_argument("name"); p.add_argument("days", type=int); limits(p)
     p.add_argument("--password", help="Trojan/Shadowsocks password of your choice; blank/omitted generates one")
@@ -5127,6 +5432,10 @@ def build_parser():
     p.add_argument("--admins", help="comma separated Telegram user ids; "
                                     "the token is read from $TELEGRAM_TOKEN "
                                     "or a hidden prompt, never from argv")
+    p = sub.add_parser("banner")
+    p.add_argument("action", nargs="?", default="show",
+                   choices=("show", "set", "reset", "enable", "disable"))
+    p.add_argument("--file", help="banner text file for set (- = stdin)")
     p = sub.add_parser("uninstall"); p.add_argument("--yes", action="store_true")
     return parser
 
@@ -5164,7 +5473,8 @@ def main(argv=None):
     elif command == "show":
         show_account(state, args.kind, args.name)
     elif command == "add-ssh":
-        add_ssh(state, args.name, args.days, args.password, args.ip_limit)
+        add_ssh(state, args.name, args.days, args.password, args.ip_limit,
+                quota_gb=args.quota_gb)
     elif command == "add-xray":
         add_xray(state, args.protocol, args.name, args.days,
                  args.quota_gb, args.ip_limit, password=args.password)
@@ -5251,6 +5561,14 @@ def main(argv=None):
         reboot_settings(args.action, args.time)
     elif command == "setup-telegram":
         setup_telegram(args.admins)
+    elif command == "banner":
+        text = None
+        if args.action == "set":
+            if not args.file:
+                die("banner set needs --file PATH (or --file - for stdin)")
+            text = (sys.stdin.read() if args.file == "-"
+                    else open(args.file, encoding="utf-8").read())
+        banner_action(args.action, text)
     elif command == "uninstall":
         uninstall(state, args.yes)
     return 0
