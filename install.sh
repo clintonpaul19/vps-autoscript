@@ -29,7 +29,7 @@ set -Eeuo pipefail
 REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main}"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py or telegram_bot.py changes.
-MANAGE_SHA256="e53dcd57e94dff6498f8d6ef448bdf9b0015f9a4e38d895e88ee4c66079fe126"
+MANAGE_SHA256="0d49e3c88d99ff81da27bcae7b75ff8220c338f24f7033e796a46c00790cff8c"
 WS_SHA256="361dc3fa20555cf47856076dd5f22de8c5e79a939075dab6d5adaad8c78b68aa"
 TELEGRAM_SHA256="44e4eaeaf9373a2cef3ea0983e48c1a142700f75631f76e70158f5c2a4aac7e2"
 
@@ -297,6 +297,11 @@ XRAY_USER="$(systemctl show xray -p User --value 2>/dev/null || true)"
 [[ -n "$XRAY_USER" ]] || XRAY_USER="nobody"
 id "$XRAY_USER" >/dev/null 2>&1 || XRAY_USER="nobody"
 install -d -m 750 -o "$XRAY_USER" -g root /var/log/vps-autoscript
+# Root-run "xray -test" would otherwise create this root-owned and the
+# service user could not open it (proven on a fresh VPS).
+touch /var/log/vps-autoscript/xray-access.log
+chown "$XRAY_USER:root" /var/log/vps-autoscript/xray-access.log
+chmod 640 /var/log/vps-autoscript/xray-access.log
 
 if [[ -s "$STATE_DIR/state.json" ]]; then
     log "Existing state found; keeping accounts, updating domain"
@@ -316,6 +321,8 @@ else
 fi
 systemctl enable --now xray
 systemctl restart xray
+sleep 2  # Type=simple: restart succeeds even if xray exits immediately
+systemctl is-active --quiet xray || die "xray died on start; see: journalctl -u xray"
 
 # --- Stable TLS files and the refresh script certbot calls on renewal ----
 # HAProxy and nginx masters start as root and read keys before dropping

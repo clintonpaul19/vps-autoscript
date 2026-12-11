@@ -398,7 +398,7 @@ def _ensure_log_dir():
     if not directory:
         return
     os.makedirs(directory, exist_ok=True)
-    # The official Xray unit runs as nobody, which cannot write into a
+    # The official Xray unit runs unprivileged (user xray currently),
     # root-owned 0755 directory and would fail to start on the access log.
     # Only fix ownership when the directory is still root's, so an
     # installer that chose a dedicated user is left alone.
@@ -407,6 +407,19 @@ def _ensure_log_dir():
             nobody = pwd.getpwnam("nobody")
             os.chown(directory, nobody.pw_uid, nobody.pw_gid)
         except (KeyError, OSError):
+            pass
+    # Proven on a fresh VPS: "xray run -test" as root CREATES the access
+    # log root-owned 0600, then the service (user xray) dies with
+    # "permission denied" -- and Type=simple means systemctl restart
+    # still returns 0. So create the file up front and keep it owned by
+    # whoever owns the directory (the xray service user).
+    if not TEST_MODE:
+        try:
+            fd = os.open(ACCESS_LOG, os.O_CREAT | os.O_APPEND, 0o640)
+            os.close(fd)
+            st = os.stat(directory)
+            os.chown(ACCESS_LOG, st.st_uid, st.st_gid)
+        except OSError:
             pass
 
 
@@ -431,6 +444,7 @@ def render_xray(state, restart=True):
         # 0644, as in v1: the official unit runs as nobody and must be able
         # to read it. The accounts in it are the reason the box should have
         # no other local users.
+        _ensure_log_dir()  # -test may have created the log as root
         os.chmod(tmp, 0o644)
         os.replace(tmp, XRAY_CONFIG)
     except BaseException:
@@ -439,6 +453,11 @@ def render_xray(state, restart=True):
         raise
     if restart:
         system_run(["systemctl", "restart", "xray"])
+        if not TEST_MODE:
+            # Type=simple: restart returns 0 even if xray exits at once.
+            time.sleep(1)
+            if subprocess.run(["systemctl", "is-active", "--quiet", "xray"]).returncode:
+                die("xray is not active after restart; see: journalctl -u xray")
 
 
 
