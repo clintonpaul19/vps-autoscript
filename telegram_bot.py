@@ -1,24 +1,36 @@
 #!/usr/bin/env python3
-"""Admin-only Telegram bot for vps-autoscript.
+"""Admin-only Telegram panel for vps-autoscript.
 
-Original code, standard library only. It long-polls the Telegram Bot API
-and turns a small set of commands into manage.py subcommand calls, so the
-bot has no account logic of its own and can never disagree with the menu
-about what an account is.
+Original code, standard library only. A proper inline-keyboard panel:
+dashboard, a submenu per protocol, conversational account creation and
+formatted cards with copyable links. Typed commands still work as a
+fallback.
 
-Configuration comes from /etc/vps-autoscript/telegram.env (written 0600 by
-`menu setup-telegram`) or the environment, which wins:
+All account logic is manage.py's, imported as a module, so the bot can
+never disagree with the terminal menu about what an account is. DNSTT
+and OpenVPN accounts are SSH accounts, shown through their own cards.
+
+Configuration comes from /etc/vps-autoscript/telegram.env (written 0600
+by `menu setup-telegram`) or the environment, which wins:
 
     TELEGRAM_TOKEN=<bot token from @BotFather>
     TELEGRAM_ADMINS=<comma separated numeric Telegram user ids>
 
-Only those ids are answered at all; everyone else is ignored in silence,
-so the bot does not confirm to a stranger that it exists. There is no
-token in this file and the token is scrubbed out of every log line.
+Only those ids are answered at all, messages and callbacks alike;
+everyone else is ignored in silence. There is no token in this file and
+the token is scrubbed out of every log line.
 """
+import contextlib
+import datetime
+import html
+import importlib.util
+import io
 import json
 import os
+import secrets
 import shlex
+import shutil
+import string
 import subprocess
 import sys
 import time
@@ -29,37 +41,86 @@ ENV_PATH = os.environ.get("VPS_AUTOSCRIPT_TELEGRAM_ENV",
                           "/etc/vps-autoscript/telegram.env")
 API_ROOT = os.environ.get("TELEGRAM_API_ROOT", "https://api.telegram.org")
 MESSAGE_LIMIT = 4000          # Telegram's cap is 4096 characters
-MAX_CHUNKS = 5                # a full account list, not a denial of service
-POLL_TIMEOUT = 50             # long-poll seconds, held open by Telegram
+POLL_TIMEOUT = 50
+PAGE_SIZE = 8
 
-HELP = """vps-autoscript bot (admins only)
-
-/status                          service status
-/list [full]                     accounts; "full" includes client links
-/online                          who is connected now
-/addssh <name> <days> [sessions]
-/addxray <vmess|vless|trojan|shadowsocks> <name> <days> [quota GB] [IP limit]
-/trial <ssh|vmess|vless|trojan|shadowsocks> [days]
-/delete <kind> <name>
-/checklogin [kind]               who is logged in, one protocol or all
-/expired                         expired and expiring accounts
-/ports                           port table
-/backup                          dated backup on the server (path only;
-                                 the file holds secrets and is never sent)
-/help
-
-Quotas and limits of 0 mean unlimited. Everything else (renewals, limits,
-backups, domain changes, uninstall) stays in the menu on the server, where
-a mistake is harder to make from a phone keyboard."""
-
-USAGE = {
-    "addssh": "/addssh <name> <days> [session limit]",
-    "addxray": "/addxray <vmess|vless|trojan|shadowsocks> <name> <days> "
-               "[quota GB] [IP limit]",
-    "trial": "/trial <ssh|vmess|vless|trojan|shadowsocks> [days]",
-    "delete": "/delete <ssh|vmess|vless|trojan|shadowsocks> <name>",
+# key -> (button label, manage.py kind, one-line note)
+PROTOCOLS = {
+    "ssh": ("🔐 SSH", "ssh", "Dropbear · WS · any payload"),
+    "vmess": ("🟣 VMess", "vmess", "WS · gRPC"),
+    "vless": ("🔵 VLESS", "vless", "WS · gRPC"),
+    "trojan": ("🟠 Trojan", "trojan", "WS · gRPC"),
+    "shadowsocks": ("⚫ Shadowsocks", "shadowsocks", "WS · 8388"),
+    "hysteria": ("🚀 Hysteria2", "hysteria", "UDP 53/443 · hopping"),
+    "dnstt": ("📡 DNSTT", "ssh", "DNS tunnel · UDP 53"),
+    "openvpn": ("🛡 OpenVPN", "ssh", "TCP/UDP 1194 · udpgw"),
 }
-KINDS = ("ssh", "vmess", "vless", "trojan", "shadowsocks", "ss")
+TITLES = {key: label.split(" ", 1)[1] for key, (label, _k, _n)
+          in PROTOCOLS.items()}
+LIMIT_LABEL = {"ssh": "session limit", "dnstt": "session limit",
+               "openvpn": "session limit", "hysteria": "device limit"}
+PASSWORD_PROTOS = ("ssh", "dnstt", "openvpn", "hysteria", "trojan",
+                   "shadowsocks")
+QUOTA_PROTOS = ("vmess", "vless", "trojan", "shadowsocks", "hysteria")
+
+COMMANDS = [
+    ("menu", "Open the panel"),
+    ("status", "Service status"),
+    ("online", "Who is connected now"),
+    ("list", "All accounts"),
+    ("expired", "Expired and expiring accounts"),
+    ("ports", "Port table"),
+    ("system", "System information"),
+    ("backup", "Dated backup on the server"),
+    ("help", "Typed commands"),
+]
+
+HELP = """<b>⌨️ Typed commands</b>
+The buttons do all of this — these are the fallback.
+
+/menu — the panel
+/status · /online [kind] · /list · /expired
+/ports · /system · /backup
+/addssh &lt;name&gt; &lt;days&gt; [sessions]
+/addxray &lt;vmess|vless|trojan|shadowsocks&gt; &lt;name&gt; &lt;days&gt; [quota GB] [IP limit]
+/addhysteria &lt;name&gt; &lt;days&gt; [quota GB] [devices]
+/dnstt — DNSTT status and records
+/trial &lt;kind&gt; [days]
+/delete &lt;kind&gt; &lt;name&gt; — asks to confirm
+/checklogin [kind]
+
+Kinds: ssh, vmess, vless, trojan, shadowsocks, hysteria, dnstt, openvpn.
+Quotas and limits of 0 mean unlimited."""
+
+
+def esc(value):
+    return html.escape(str(value), quote=False)
+
+
+def btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def kb(*rows):
+    return {"inline_keyboard": [list(row) for row in rows if row]}
+
+
+def bar(fraction, width=10):
+    fraction = max(0.0, min(1.0, fraction or 0.0))
+    filled = int(round(fraction * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def fit(lines, limit=MESSAGE_LIMIT):
+    """Join lines without ever cutting an HTML tag in half."""
+    out, size = [], 0
+    for line in lines:
+        if size + len(line) + 1 > limit - 40:
+            out.append("<i>…truncated — use the buttons to page through</i>")
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -105,7 +166,6 @@ def load_config(env=None, path=ENV_PATH):
 
 
 def manage_path():
-    """manage.py beside this file first, then the installed location."""
     candidates = [os.environ.get("VPS_AUTOSCRIPT_MANAGE"),
                   os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "manage.py"),
@@ -116,6 +176,17 @@ def manage_path():
     return "/usr/local/lib/vps-autoscript/manage.py"
 
 
+def load_manage():
+    spec = importlib.util.spec_from_file_location("vps_manage",
+                                                  manage_path())
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # The bot replies with the card itself; a second notification message
+    # for the same action would just be spam.
+    module.notify = lambda state, text: False
+    return module
+
+
 def is_admin(user_id, admins):
     try:
         return int(user_id) in admins
@@ -123,22 +194,13 @@ def is_admin(user_id, admins):
         return False
 
 
-# --------------------------------------------------------------------------
-# Command parsing: Telegram text in, manage.py argv out
-# --------------------------------------------------------------------------
-
 def parse_command(text):
-    """('/addxray@vpsbot vless alice 30') -> ('addxray', ['vless', ...]).
-
-    Returns (None, []) for anything that is not a command, so ordinary
-    chatter in a group is never treated as an instruction.
-    """
     text = (text or "").strip()
     if not text.startswith("/"):
         return None, []
     try:
         parts = shlex.split(text)
-    except ValueError:      # unbalanced quotes; fall back to plain words
+    except ValueError:
         parts = text.split()
     if not parts:
         return None, []
@@ -146,127 +208,804 @@ def parse_command(text):
     return (command or None), parts[1:]
 
 
-def _number(value, label, integer=True):
+def _number(value, label, integer=True, positive=False):
     try:
         number = int(value) if integer else float(value)
-    except ValueError:
-        raise ValueError(f"{label} must be a number, not {value!r}")
-    if number < 0:
-        raise ValueError(f"{label} must not be negative")
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} must be a number")
+    if number < 0 or (positive and number == 0):
+        raise ValueError(f"{label} must be "
+                         + ("positive" if positive else "0 or more"))
     return number
 
 
-def _kind(value, allow_ssh=True):
-    kind = value.lower()
-    if kind not in KINDS or (kind == "ssh" and not allow_ssh):
-        allowed = "vmess, vless, trojan or shadowsocks" if not allow_ssh \
-            else "ssh, vmess, vless, trojan or shadowsocks"
-        raise ValueError(f"kind must be {allowed}, not {value!r}")
-    return "shadowsocks" if kind == "ss" else kind
+def _proto(value):
+    key = {"ss": "shadowsocks", "hy2": "hysteria",
+           "hysteria2": "hysteria"}.get((value or "").lower(),
+                                         (value or "").lower())
+    if key not in PROTOCOLS:
+        raise ValueError("kind must be " + ", ".join(PROTOCOLS))
+    return key
 
 
-def manage_argv(command, args):
-    """Translate one bot command to manage.py arguments.
+# --------------------------------------------------------------------------
+# The panel: screens are (HTML text, inline keyboard)
+# --------------------------------------------------------------------------
 
-    Returns None for commands answered here (/help), raises ValueError
-    with a message fit to send back for anything malformed. Arguments are
-    checked here and passed as a list, never through a shell, so a name
-    full of semicolons is just an invalid name.
-    """
-    if command in ("help", "start"):
-        return None
-    if command == "status":
-        return ["status"]
-    if command in ("online", "checklogin"):
-        return ["online", _kind(args[0])] if args else ["online"]
-    if command == "expired":
-        return ["expired"]
-    if command == "ports":
-        return ["ports"]
-    if command == "backup":
-        return ["backup", "--auto"]
-    if command == "list":
-        if args and args[0].lower() not in ("full", "brief"):
-            raise ValueError("/list takes nothing, or 'full' for client links")
-        return ["list"] if args and args[0].lower() == "full" \
-            else ["list", "--brief"]
-    if command == "addssh":
-        if len(args) not in (2, 3):
-            raise ValueError("usage: " + USAGE["addssh"])
-        argv = ["add-ssh", args[0], str(_number(args[1], "days"))]
-        if len(args) == 3:
-            argv += ["--ip-limit", str(_number(args[2], "session limit"))]
-        return argv
-    if command == "addxray":
-        if len(args) not in (3, 4, 5):
-            raise ValueError("usage: " + USAGE["addxray"])
-        argv = ["add-xray", _kind(args[0], allow_ssh=False), args[1],
-                str(_number(args[2], "days"))]
-        if len(args) >= 4:
-            argv += ["--quota-gb",
-                     str(_number(args[3], "quota GB", integer=False))]
-        if len(args) == 5:
-            argv += ["--ip-limit", str(_number(args[4], "IP limit"))]
-        return argv
-    if command == "trial":
-        if len(args) not in (1, 2):
-            raise ValueError("usage: " + USAGE["trial"])
-        argv = ["trial", _kind(args[0])]
-        if len(args) == 2:
-            argv.append(str(_number(args[1], "days")))
-        return argv
-    if command == "delete":
-        if len(args) != 2:
-            raise ValueError("usage: " + USAGE["delete"])
-        return ["delete", _kind(args[0]), args[1]]
-    raise ValueError(f"unknown command /{command}\n\n{HELP}")
+class Panel:
+    def __init__(self, mg=None):
+        self.mg = mg if mg is not None else load_manage()
 
+    def state(self):
+        return self.mg.load_state()
 
-def run_manage(argv, timeout=120):
-    try:
-        result = subprocess.run([sys.executable, manage_path(), *argv],
-                                capture_output=True, text=True,
-                                timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return f"manage.py {' '.join(argv)} timed out after {timeout}s"
-    except OSError as exc:
-        return f"could not run manage.py: {exc}"
-    output = (result.stdout + result.stderr).strip()
-    if result.returncode != 0 and not output:
-        output = f"manage.py {' '.join(argv)} failed ({result.returncode})"
-    return output or "(no output)"
+    def accounts(self, state, proto):
+        kind = PROTOCOLS[proto][1]
+        if kind == "ssh":
+            return list(state["ssh"])
+        if kind == "hysteria":
+            return list(state.get("hysteria", []))
+        return [a for a in state["xray"] if a["protocol"] == kind]
 
+    def _quiet(self, fn, *args, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn(*args, **kwargs)
 
-def truncate_text(text, limit=MESSAGE_LIMIT * MAX_CHUNKS):
-    text = text or ""
-    if len(text) <= limit:
-        return text
-    note = "\n\n[truncated; run the menu on the server for the rest]"
-    return text[:limit - len(note)].rstrip() + note
+    def _capture(self, fn, *args, **kwargs):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = fn(*args, **kwargs)
+        return result, buffer.getvalue()
 
+    # -- dashboard -------------------------------------------------------
 
-def chunk_text(text, limit=MESSAGE_LIMIT):
-    """Split on line boundaries where possible; links are long single
-    lines, so a hard split is still needed as the fallback."""
-    text = truncate_text(text)
-    chunks = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        chunks.append(text[:cut].rstrip("\n"))
-        text = text[cut:].lstrip("\n")
-    if text:
-        chunks.append(text)
-    return chunks or ["(no output)"]
+    def _resources(self):
+        mem = {}
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    key, _, rest = line.partition(":")
+                    if rest.split():
+                        mem[key] = int(rest.split()[0]) * 1024
+        except (OSError, ValueError):
+            pass
+        total = mem.get("MemTotal", 0)
+        used = total - mem.get("MemAvailable", 0)
+        return used, total, shutil.disk_usage("/")
 
+    def dashboard(self):
+        mg, state = self.mg, self.state()
+        ram_used, ram_total, disk = self._resources()
+        cert = mg._cert_days()
+        traffic = mg._vnstat_totals()
+        counts = mg._account_counts(state)
+        online = mg._online_count(state)
+        states = mg._service_states(state)
+        green = sum(1 for v in states.values() if v == "green")
+        lines = [
+            "⚡ <b>VPS AUTOSCRIPT</b>",
+            "<i>premium tunnel panel</i>",
+            "",
+            f"🌐 <b>{esc(state['domain'])}</b>",
+            f"🖥 <code>{esc(mg.server_ipv4() or 'unknown')}</code>"
+            f" · ⏱ {esc(mg._human_uptime())}"
+            f" · load {os.getloadavg()[0]:.2f}",
+            "",
+            f"🧠 RAM  <code>{bar(ram_used / ram_total if ram_total else 0)}"
+            f"</code> {esc(mg._compact_bytes(ram_used))}/"
+            f"{esc(mg._compact_bytes(ram_total))}",
+            f"💾 Disk <code>{bar(disk.used / disk.total if disk.total else 0)}"
+            f"</code> {esc(mg._compact_bytes(disk.used))}/"
+            f"{esc(mg._compact_bytes(disk.total))}",
+        ]
+        if traffic:
+            lines.append(f"📊 Today ↓ {esc(mg.format_bytes(traffic[0]))}"
+                         f" · ↑ {esc(mg.format_bytes(traffic[1]))}")
+            lines.append(f"📅 Month ↓ {esc(mg.format_bytes(traffic[2]))}"
+                         f" · ↑ {esc(mg.format_bytes(traffic[3]))}")
+        lines += [
+            "🔒 Cert " + ("—" if cert is None else
+                          "<b>EXPIRED</b>" if cert < 0
+                          else f"{cert} day(s) left"),
+            f"🟢 Services {green}/{len(states)} healthy"
+            f" · 👥 <b>{online} online</b>",
+            "",
+            "<b>Accounts</b>",
+            f"SSH {counts['ssh']} · VMess {counts['vmess']}"
+            f" · VLESS {counts['vless']} · Trojan {counts['trojan']}",
+            f"Shadowsocks {counts['shadowsocks']}"
+            f" · Hysteria2 {counts['hysteria']}",
+            "<i>DNSTT and OpenVPN share the SSH accounts.</i>",
+        ]
+        keys = list(PROTOCOLS)
+        rows = [[btn(PROTOCOLS[k][0], f"p|{k}") for k in keys[i:i + 2]]
+                for i in range(0, len(keys), 2)]
+        rows += [
+            [btn("📈 Status", "status"), btn("👥 Online", "online")],
+            [btn("🗂 All Accounts", "all|0"), btn("⏰ Expired", "expired")],
+            [btn("🛠 System", "system"), btn("💾 Backup", "backup")],
+            [btn("🔄 Refresh", "menu")],
+        ]
+        return fit(lines), kb(*rows)
 
-def handle_command(command, args, runner=run_manage):
-    try:
-        argv = manage_argv(command, args)
-    except ValueError as exc:
-        return str(exc)
-    return HELP if argv is None else truncate_text(runner(argv))
+    # -- status / system ---------------------------------------------------
+
+    def status_screen(self):
+        mg, state = self.mg, self.state()
+        states = mg._service_states(state)
+        groups = [
+            ("🌐 Core", ("HAProxy", "nginx", "Xray")),
+            ("🔐 SSH", ("SSH", "Dropbear", "WebSocket", "Payload",
+                        "SSH-SSL")),
+            ("🚀 UDP", ("Hysteria", "UDP53", "DNSTT", "UDP gw")),
+            ("🧰 Services", ("OpenVPN", "SOCKS5", "Fail2ban", "vnStat")),
+        ]
+        icons = {"green": "🟢", "amber": "🟡", "red": "🔴", None: "⚪"}
+        lines = ["📈 <b>Service status</b>",
+                 "<i>Green means running and its ports listening.</i>"]
+        seen = set()
+        for title, labels in groups:
+            present = [x for x in labels if x in states]
+            if not present:
+                continue
+            lines += ["", f"<b>{title}</b>"]
+            for label in present:
+                seen.add(label)
+                lines.append(f"{icons[states[label]]} {esc(label)}")
+        for label in states:
+            if label not in seen:
+                lines.append(f"{icons[states[label]]} {esc(label)}")
+        optional = []
+        if not state.get("dnstt", {}).get("enabled"):
+            optional.append("⚪ DNSTT — not enabled")
+        for unit, label in (("vps-autoscript-reboot.timer", "Auto-reboot"),
+                            ("vps-autoscript-slowdns", "SlowDNS (iodine)")):
+            active = mg._unit_active(unit)
+            optional.append(f"{'🟢' if active else '⚪'} {label} — "
+                            + ("on" if active else "off, optional"))
+        lines += ["", "<b>Optional</b>"] + optional
+        return fit(lines), kb([btn("🔄 Refresh", "status"),
+                               btn("🔌 Ports", "ports")],
+                              [btn("⬅️ Main menu", "menu")])
+
+    def system_screen(self):
+        mg, state = self.mg, self.state()
+        ram_used, ram_total, disk = self._resources()
+        os_release = mg._read_kv_file("/etc/os-release", "=")
+        counts = mg._account_counts(state)
+        lines = [
+            "🛠 <b>System</b>", "",
+            f"🌐 <b>{esc(state['domain'])}</b>",
+            f"🖥 {esc(os_release.get('PRETTY_NAME', 'unknown'))}",
+            f"🐧 Kernel <code>{esc(os.uname().release)}</code>",
+            f"⚙️ {esc(mg._cpu_model())} ×{os.cpu_count() or 1}",
+            f"🧠 RAM <code>{bar(ram_used / ram_total if ram_total else 0)}"
+            f"</code> {esc(mg.format_bytes(ram_used))} of "
+            f"{esc(mg.format_bytes(ram_total))}",
+            f"💾 Disk <code>{bar(disk.used / disk.total if disk.total else 0)}"
+            f"</code> {esc(mg.format_bytes(disk.used))} of "
+            f"{esc(mg.format_bytes(disk.total))}"
+            f" · {esc(mg.format_bytes(disk.free))} free",
+            f"⏱ Uptime {esc(mg._human_uptime())} · load "
+            + ", ".join(f"{n:.2f}" for n in os.getloadavg()),
+            "",
+            f"👥 {sum(counts.values())} accounts · "
+            f"{mg._online_count(state)} online now",
+        ]
+        traffic = mg._vnstat_totals()
+        if traffic:
+            lines.append(f"📊 Today ↓ {esc(mg.format_bytes(traffic[0]))}"
+                         f" · ↑ {esc(mg.format_bytes(traffic[1]))}")
+            lines.append(f"📅 Month ↓ {esc(mg.format_bytes(traffic[2]))}"
+                         f" · ↑ {esc(mg.format_bytes(traffic[3]))}")
+        return fit(lines), kb([btn("🔌 Ports", "ports"),
+                               btn("📈 Status", "status")],
+                              [btn("⬅️ Main menu", "menu")])
+
+    def ports_screen(self):
+        _result, text = self._capture(self.mg.ports_report)
+        lines = ["🔌 <b>Ports</b>", ""]
+        for raw in text.splitlines():
+            if not raw.strip():
+                continue
+            mark = raw.rsplit("[", 1)[-1].rstrip("]") if "[" in raw else ""
+            body = raw.rsplit("  [", 1)[0]
+            parts = body.split(None, 2)
+            icon = ("🟢" if mark in ("up", "redirect present")
+                    else "🟡" if "partly" in mark or "not checked" in mark
+                    else "⚪" if mark == "off" else "🔴")
+            if len(parts) == 3:
+                lines.append(f"{icon} <code>{esc(parts[0])} "
+                             f"{esc(parts[1])}</code>\n    {esc(parts[2])}")
+            else:
+                lines.append(f"{icon} {esc(body)}")
+        return fit(lines), kb([btn("⬅️ Main menu", "menu")])
+
+    # -- online / expired --------------------------------------------------
+
+    def online_lines(self, state, proto=None):
+        mg = self.mg
+        lines = []
+        kind = PROTOCOLS[proto][1] if proto else None
+        if kind in (None, "vmess", "vless", "trojan", "shadowsocks"):
+            seen = mg.parse_access_log(mg.read_access_log_tail())
+            for acct in state["xray"]:
+                if not mg.is_active(acct) or (kind and
+                                             acct["protocol"] != kind):
+                    continue
+                ips = mg.online_ips(acct, seen)
+                if ips:
+                    lines.append(
+                        f"🟢 <b>{esc(TITLES[acct['protocol']])}</b> "
+                        f"<code>{esc(acct['name'])}</code> — {len(ips)} IP(s)"
+                        f"\n    <code>{esc(', '.join(sorted(ips)))}</code>")
+        if kind in (None, "hysteria"):
+            devices = mg._hysteria_devices(state)
+            if devices is None and state.get("hysteria"):
+                lines.append("🟡 <b>Hysteria2</b> — stats API not answering")
+            for acct in state.get("hysteria", []):
+                count = (devices or {}).get(acct["name"], 0)
+                if count and mg.is_active(acct):
+                    lines.append(f"🟢 <b>Hysteria2</b> "
+                                 f"<code>{esc(acct['name'])}</code> — "
+                                 f"{count} device(s)")
+        if kind in (None, "ssh"):
+            sessions = mg.ssh_sessions()
+            for acct in state["ssh"]:
+                mine = sessions.get(acct["name"], ())
+                if mine:
+                    routes = ", ".join(sorted({c for _p, _s, c in mine}))
+                    lines.append(f"🟢 <b>SSH</b> <code>{esc(acct['name'])}"
+                                 f"</code> — {len(mine)} session(s) "
+                                 f"({esc(routes)})")
+            for _log, name, address in mg.openvpn_clients():
+                lines.append(f"🟢 <b>OpenVPN</b> <code>{esc(name)}</code>"
+                             f" — <code>{esc(address)}</code>")
+        return lines
+
+    def online_screen(self, proto=None):
+        state = self.state()
+        title = TITLES[proto] if proto else "Online now"
+        body = self.online_lines(state, proto)
+        lines = [f"👥 <b>{esc(title)}</b>", ""] + (
+            body or ["<i>Nobody online.</i>"])
+        if proto == "dnstt":
+            lines += ["", "<i>DNSTT lands on Dropbear, so these are the "
+                          "SSH sessions it shares.</i>"]
+        back = f"p|{proto}" if proto else "menu"
+        return fit(lines), kb([btn("🔄 Refresh",
+                                   f"online|{proto}" if proto else "online")],
+                              [btn("⬅️ Back", back)])
+
+    def expired_screen(self, proto=None):
+        mg, state = self.mg, self.state()
+        today = datetime.date.today()
+        pools = ([(proto, self.accounts(state, proto))] if proto else
+                 [("ssh", state["ssh"])]
+                 + [(a["protocol"], [a]) for a in state["xray"]]
+                 + [("hysteria", state.get("hysteria", []))])
+        rows = []
+        for label, pool in pools:
+            for acct in pool:
+                expiry = datetime.date.fromisoformat(acct["expiry"])
+                days = (expiry - today).days
+                if days < 0:
+                    rows.append(f"🔴 <b>{esc(TITLES[label])}</b> "
+                                f"<code>{esc(acct['name'])}</code> — expired "
+                                f"{esc(acct['expiry'])}")
+                elif days <= 3:
+                    rows.append(f"🟡 <b>{esc(TITLES[label])}</b> "
+                                f"<code>{esc(acct['name'])}</code> — "
+                                f"{days} day(s) left")
+        lines = ["⏰ <b>Expired &amp; expiring</b>", ""] + (
+            rows or ["<i>Nothing expired, nothing expiring within "
+                     "3 days.</i>"])
+        return fit(lines), kb([btn("⬅️ Back",
+                                   f"p|{proto}" if proto else "menu")])
+
+    # -- protocol menus and lists ------------------------------------------
+
+    def proto_menu(self, proto):
+        state = self.state()
+        label, _kind, note = PROTOCOLS[proto]
+        count = len(self.accounts(state, proto))
+        lines = [f"{label.split(' ')[0]} <b>{esc(TITLES[proto])}</b>",
+                 f"<i>{esc(note)}</i>", "",
+                 f"👥 {count} account(s)"
+                 + (" · shared SSH accounts" if proto in
+                    ("dnstt", "openvpn") else "")]
+        if proto == "dnstt":
+            info = state.get("dnstt", {})
+            lines.append("🟢 <code>" + esc(info["domain"]) + "</code>"
+                         if info.get("enabled") and info.get("domain")
+                         else "⚪ Not enabled yet")
+        rows = [
+            [btn("➕ Create", f"create|{proto}"),
+             btn("🎁 Trial", f"trial|{proto}")],
+            [btn("🗂 Accounts", f"list|{proto}|0|show"),
+             btn("👥 Check login", f"online|{proto}")],
+            [btn("♻️ Renew", f"list|{proto}|0|renew"),
+             btn("🗑 Delete", f"list|{proto}|0|delete")],
+            [btn("⏰ Expired", f"expired|{proto}")],
+        ]
+        if proto == "dnstt":
+            rows.append([btn("📡 Status & records", "dnstt")])
+        if proto == "openvpn":
+            rows.append([btn("⬇️ Client files", "ovpnfiles")])
+        rows.append([btn("⬅️ Main menu", "menu")])
+        return fit(lines), kb(*rows)
+
+    def _account_line(self, acct):
+        mg = self.mg
+        status = mg._status_text(acct)
+        icon = "🟢" if status == "ACTIVE" else "🔴"
+        return (f"{icon} <code>{esc(acct['name'])}</code> · expires "
+                f"{esc(acct['expiry'])}"
+                + ("" if status == "ACTIVE" else f" · {esc(status)}"))
+
+    def list_screen(self, proto, page=0, mode="show"):
+        state = self.state()
+        accounts = self.accounts(state, proto)
+        pages = max(1, (len(accounts) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(page, 0), pages - 1)
+        chunk = accounts[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        verb = {"show": "Tap an account for its card.",
+                "delete": "Tap an account to delete it.",
+                "renew": "Tap an account to renew it."}[mode]
+        lines = [f"🗂 <b>{esc(TITLES[proto])} accounts</b>"
+                 f" · {len(accounts)}", f"<i>{verb}</i>", ""]
+        lines += [self._account_line(a) for a in chunk] or \
+            ["<i>No accounts yet.</i>"]
+        rows = []
+        for acct in chunk:
+            target = (f"del|{proto}|{acct['name']}" if mode == "delete"
+                      else f"ren|{proto}|{acct['name']}" if mode == "renew"
+                      else f"show|{proto}|{acct['name']}")
+            rows.append([btn(f"👤 {acct['name']}", target)])
+        nav = []
+        if page:
+            nav.append(btn("⬅️ Prev", f"list|{proto}|{page - 1}|{mode}"))
+        if pages > 1:
+            nav.append(btn(f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(btn("Next ➡️", f"list|{proto}|{page + 1}|{mode}"))
+        rows += [nav, [btn("➕ Create", f"create|{proto}"),
+                       btn("⬅️ Back", f"p|{proto}")]]
+        return fit(lines), kb(*rows)
+
+    def all_screen(self, page=0):
+        state = self.state()
+        rows_all = ([("ssh", a) for a in state["ssh"]]
+                    + [(a["protocol"], a) for a in state["xray"]]
+                    + [("hysteria", a)
+                       for a in state.get("hysteria", [])])
+        pages = max(1, (len(rows_all) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(page, 0), pages - 1)
+        chunk = rows_all[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        lines = [f"🗂 <b>All accounts</b> · {len(rows_all)}",
+                 "<i>DNSTT/OpenVPN share SSH. Tap for the card.</i>", ""]
+        lines += [f"<b>{esc(TITLES[p])}</b> " + self._account_line(a)
+                  for p, a in chunk] or ["<i>No accounts yet.</i>"]
+        rows = [[btn(f"{TITLES[p]} · {a['name']}", f"show|{p}|{a['name']}")]
+                for p, a in chunk]
+        nav = []
+        if page:
+            nav.append(btn("⬅️ Prev", f"all|{page - 1}"))
+        if pages > 1:
+            nav.append(btn(f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(btn("Next ➡️", f"all|{page + 1}"))
+        rows += [nav, [btn("⬅️ Main menu", "menu")]]
+        return fit(lines), kb(*rows)
+
+    # -- cards ---------------------------------------------------------------
+
+    def card(self, proto, acct, state=None, password=None, created=False):
+        mg = self.mg
+        state = state or self.state()
+        domain = state["domain"]
+        limit = acct.get("ip_limit") or "unlimited"
+        lines = [f"{PROTOCOLS[proto][0].split(' ')[0]} "
+                 f"<b>{esc(TITLES[proto])} account"
+                 + (" created" if created else "") + "</b>", "",
+                 f"👤 Username <code>{esc(acct['name'])}</code>"]
+        links = []
+        if proto in ("ssh", "openvpn", "dnstt"):
+            lines.append("🔑 Password " + (f"<code>{esc(password)}</code>"
+                         if password else
+                         "<i>not stored — shown once at creation</i>"))
+        if proto == "dnstt":
+            info = state.get("dnstt", {})
+            lines += [
+                f"📡 Nameserver <code>{esc(info.get('domain') or 'not set up')}</code>",
+                f"🔐 Public key <code>{esc(mg._dnstt_pubkey() or 'not set up')}</code>",
+                "🌍 Resolver: carrier DNS, or a public resolver",
+                "<i>Put the nameserver above in the app, not the tns. "
+                "record. Same SSH login works on SSH/OpenVPN.</i>",
+            ]
+            if not info.get("enabled"):
+                lines.append("🟡 DNSTT is not enabled on this server yet.")
+        elif proto in ("ssh", "openvpn"):
+            lines += [
+                f"🌐 Domain <code>{esc(domain)}</code>",
+                f"🖥 IPv4 <code>{esc(mg.server_ipv4() or '—')}</code>",
+                "",
+                "🔐 OpenSSH <code>22 / 2222 / 2223</code>",
+                "💧 Dropbear <code>109 / 143</code>",
+                "🔒 SSH-SSL <code>445 / 777</code>",
+                "✨ WS TLS <code>443 / 8443 / 2096 / 2087</code>",
+                "✨ WS plain <code>80 / 8080 / 8880</code>",
+                "🧩 Any payload: <b>YES</b> · path <code>/ssh-ws</code>",
+                "🛡 OpenVPN <code>TCP+UDP 1194</code> · SOCKS5 "
+                "<code>1080</code>",
+                "📦 UDP gw <code>7100 / 7200 / 7300</code>",
+            ]
+            url = mg.download_url(state)
+            if url:
+                links = [("OpenVPN UDP", url + "client-udp.ovpn"),
+                         ("OpenVPN TCP", url + "client-tcp.ovpn")]
+        elif proto == "hysteria":
+            lines += [
+                f"🔑 Password <code>{esc(acct['secret'])}</code>",
+                f"🧾 Auth (apps) <code>{esc(acct['name'])}:"
+                f"{esc(acct['secret'])}</code>",
+                f"🌐 Domain <code>{esc(domain)}</code>",
+                "🚀 UDP <code>53 · 443 · hopping 20000-30000</code>",
+                "✨ Any SNI · Allow Insecure <b>ON</b>",
+                "<i>One-field apps need username:password, not the "
+                "password alone.</i>",
+            ]
+            links = mg.links_for(state, acct)
+        else:
+            secret_label = ("UUID" if proto in ("vmess", "vless")
+                            else "Password")
+            spec = mg.PROTOCOLS[proto]
+            lines += [
+                f"🔑 {secret_label} <code>{esc(acct['secret'])}</code>",
+                f"🌐 Domain <code>{esc(domain)}</code>",
+                f"🛣 WS path <code>{esc(spec['path'])}</code>",
+                "✨ TLS <code>443 / 8443 / 2096 / 2087</code>",
+                "✨ Plain <code>80 / 8080 / 8880</code>",
+            ]
+            if spec.get("grpc_service"):
+                lines.append(f"⚡ gRPC <code>2053 · "
+                             f"{esc(spec['grpc_service'])}</code>")
+            if proto == "shadowsocks":
+                lines.append(f"⚫ Direct <code>8388 TCP+UDP</code> · "
+                             f"<code>{esc(mg.SS_METHOD)}</code>")
+            links = mg.links_for(state, acct)
+        lines.append("")
+        if proto in QUOTA_PROTOS:
+            lines.append(f"📊 Quota {esc(mg._quota_text(acct))}")
+        lines += [
+            f"👥 {esc(LIMIT_LABEL.get(proto, 'IP limit').capitalize())}: "
+            f"<b>{esc(limit)}</b>",
+            f"⏰ Expires {esc(mg._expiry_text(acct))}",
+            f"📌 Status <b>{esc(mg._status_text(acct))}</b>",
+        ]
+        for label, link in links:
+            lines += ["", f"<b>{esc(label)}</b>", f"<code>{esc(link)}</code>"]
+        name = acct["name"]
+        rows = [[btn("♻️ Renew", f"ren|{proto}|{name}"),
+                 btn("🗑 Delete", f"del|{proto}|{name}")],
+                [btn("🗂 Accounts", f"list|{proto}|0|show"),
+                 btn("⬅️ Back", f"p|{proto}")]]
+        return fit(lines), kb(*rows)
+
+    def show_screen(self, proto, name):
+        state = self.state()
+        acct = self.mg.find_account(state, PROTOCOLS[proto][1], name)
+        return self.card(proto, acct, state)
+
+    def dnstt_screen(self):
+        mg, state = self.mg, self.state()
+        info = state.get("dnstt", {})
+        domain = info.get("domain") or f"t.{state['domain']}"
+        tns = info.get("tns") or f"tns.{state['domain']}"
+        ip = mg._mux_ipv4() or mg.server_ipv4() or "this server IPv4"
+        lines = [
+            "📡 <b>DNSTT</b>", "",
+            ("🟢 Enabled" if info.get("enabled") else "⚪ Not enabled"),
+            f"🌐 Nameserver <code>{esc(domain)}</code>",
+            f"🔐 Public key <code>{esc(mg._dnstt_pubkey() or 'not set up')}</code>",
+            "💧 Upstream <code>Dropbear 127.0.0.1:143</code>",
+            "",
+            "<b>DNS records</b>",
+            f"A <code>{esc(tns)}</code> → <code>{esc(ip)}</code>",
+            f"NS <code>{esc(domain)}</code> → <code>{esc(tns)}</code>",
+            "<i>No AAAA for either, nothing else under the zone. "
+            "Setup/reconfigure stays in the terminal menu.</i>",
+        ]
+        return fit(lines), kb([btn("⬅️ DNSTT", "p|dnstt")])
+
+    def ovpn_files_screen(self):
+        state = self.state()
+        self._quiet(self.mg.ensure_openvpn_client_files, state)
+        url = self.mg.download_url(state)
+        if not url:
+            lines = ["🛡 <b>OpenVPN client files</b>", "",
+                     "<i>No download token on this server yet.</i>"]
+        else:
+            lines = ["🛡 <b>OpenVPN client files</b>", "",
+                     "<b>UDP</b>", f"<code>{esc(url)}client-udp.ovpn</code>",
+                     "", "<b>TCP</b>",
+                     f"<code>{esc(url)}client-tcp.ovpn</code>"]
+        return fit(lines), kb([btn("⬅️ OpenVPN", "p|openvpn")])
+
+    def backup_screen(self):
+        return ("💾 <b>Backup</b>\n\nMake a dated backup on the server?\n"
+                "<i>Only the path comes back — the file holds secrets "
+                "and is never sent.</i>",
+                kb([btn("✅ Back up now", "backup|go")],
+                   [btn("⬅️ Main menu", "menu")]))
+
+    def do_backup(self):
+        path = self._quiet(self.mg.auto_backup, self.state())
+        return (f"✅ <b>Backup done</b>\n\n<code>{esc(path)}</code>",
+                kb([btn("⬅️ Main menu", "menu")]))
+
+    # -- mutations -----------------------------------------------------------
+
+    def create_account(self, proto, data):
+        mg, state = self.mg, self.state()
+        kind = PROTOCOLS[proto][1]
+        if kind == "ssh":
+            acct = self._quiet(
+                mg.add_ssh, state, data["name"], data["days"],
+                data.get("password"), data.get("limit", 0),
+                presentation="dnstt" if proto == "dnstt" else "ssh")
+        elif kind == "hysteria":
+            acct = self._quiet(mg.add_hysteria, state, data["name"],
+                               data["days"], data.get("quota", 0),
+                               data.get("limit", 0),
+                               password=data.get("password"))
+        else:
+            acct = self._quiet(mg.add_xray, state, kind, data["name"],
+                               data["days"], data.get("quota", 0),
+                               data.get("limit", 0),
+                               password=data.get("password"))
+        return self.card(proto, acct, state, data.get("password"),
+                         created=True)
+
+    def trial_account(self, proto, days=1):
+        state = self.state()
+        existing = {a["name"] for a in self.accounts(state, proto)}
+        for _ in range(50):
+            name = "trial-" + secrets.token_hex(3)
+            if name not in existing:
+                break
+        password = None
+        if proto in PASSWORD_PROTOS:
+            alphabet = string.ascii_letters + string.digits
+            password = "".join(secrets.choice(alphabet) for _ in range(16))
+        return self.create_account(proto, {"name": name, "days": days,
+                                           "password": password,
+                                           "quota": 0, "limit": 0})
+
+    def delete_confirm(self, proto, name):
+        return (f"🗑 <b>Delete {esc(TITLES[proto])} account?</b>\n\n"
+                f"<code>{esc(name)}</code>\n"
+                + ("<i>This is an SSH account — SSH, DNSTT and OpenVPN "
+                   "all lose it.</i>\n" if PROTOCOLS[proto][1] == "ssh"
+                   else "")
+                + "This cannot be undone.",
+                kb([btn("🗑 Yes, delete", f"delyes|{proto}|{name}")],
+                   [btn("⬅️ Cancel", f"p|{proto}")]))
+
+    def do_delete(self, proto, name):
+        self._quiet(self.mg.delete, self.state(), PROTOCOLS[proto][1], name)
+        return (f"✅ Deleted <b>{esc(TITLES[proto])}</b> "
+                f"<code>{esc(name)}</code>",
+                kb([btn("🗂 Accounts", f"list|{proto}|0|show")],
+                   [btn("⬅️ Back", f"p|{proto}")]))
+
+    def do_renew(self, proto, name, days):
+        state = self.state()
+        acct = self._quiet(self.mg.renew, state, PROTOCOLS[proto][1],
+                           name, days)
+        return self.card(proto, acct, state)
+
+    # -- conversational flows ------------------------------------------------
+
+    def create_steps(self, proto):
+        steps = [("name", "👤 Username?\n<i>Lowercase letters, digits, "
+                  "- or _ (2–31 chars)</i>")]
+        if proto in PASSWORD_PROTOS:
+            steps.append(("password", "🔑 Password of your choice?\n"
+                          "<i>Your message is deleted after you send it.</i>"))
+        steps.append(("days", "📅 How many days?\n<i>e.g. 30</i>"))
+        if proto in QUOTA_PROTOS:
+            steps.append(("quota", "📊 Quota in GB?\n"
+                          "<i>0 = unlimited</i>"))
+        label = LIMIT_LABEL.get(proto, "IP limit")
+        steps.append(("limit", f"👥 {label.capitalize()}?\n"
+                      "<i>0 = unlimited</i>"))
+        return steps
+
+    def start_flow(self, flow):
+        return flow, self.flow_screen(flow)
+
+    def flow_screen(self, flow, error=None):
+        proto = flow["proto"]
+        if flow["type"] == "renew":
+            prompt = (f"♻️ Renew <code>{esc(flow['name'])}</code>\n\n"
+                      "📅 Extra days?\n<i>e.g. 30</i>")
+            steps_total = 1
+        else:
+            steps = self.create_steps(proto)
+            steps_total = len(steps)
+            prompt = steps[flow["step"]][1]
+        lines = [f"{PROTOCOLS[proto][0].split(' ')[0]} "
+                 f"<b>{esc(TITLES[proto])}</b>"
+                 + (f" · step {flow['step'] + 1}/{steps_total}"
+                    if flow["type"] == "create" else ""), ""]
+        if error:
+            lines += [f"🟡 {esc(error)}", ""]
+        lines.append(prompt)
+        return fit(lines), kb([btn("✖️ Cancel", "cancel")])
+
+    def advance_flow(self, flow, text):
+        """(screen, finished). Validation errors re-ask the same step."""
+        text = (text or "").strip()
+        proto = flow["proto"]
+        try:
+            if flow["type"] == "renew":
+                days = _number(text, "days", positive=True)
+                return self.do_renew(proto, flow["name"], days), True
+            steps = self.create_steps(proto)
+            key = steps[flow["step"]][0]
+            if key == "name":
+                self.mg.check_name(text)
+                if any(a["name"] == text
+                       for a in self.accounts(self.state(), proto)):
+                    raise ValueError(f"{text} already exists")
+                value = text
+            elif key == "password":
+                if not text or " " in text:
+                    raise ValueError("password must not be empty or "
+                                     "contain spaces")
+                value = self.mg.check_password(
+                    text, system_account=PROTOCOLS[proto][1] == "ssh")
+            elif key == "days":
+                value = _number(text, "days", positive=True)
+            elif key == "quota":
+                value = _number(text, "quota GB", integer=False)
+            else:
+                value = _number(text, "limit")
+        except Exception as exc:
+            return self.flow_screen(flow, str(exc)), False
+        flow["data"][key] = value
+        flow["step"] += 1
+        if flow["step"] < len(steps):
+            return self.flow_screen(flow), False
+        return self.create_account(proto, flow["data"]), True
+
+    # -- typed commands --------------------------------------------------------
+
+    def handle_command(self, command, args):
+        if command in ("start", "menu"):
+            return self.dashboard()
+        if command == "help":
+            return HELP, kb([btn("⚡ Open panel", "menu")])
+        if command == "status":
+            return self.status_screen()
+        if command in ("online", "checklogin"):
+            return self.online_screen(_proto(args[0]) if args else None)
+        if command == "list":
+            return self.all_screen()
+        if command == "expired":
+            return self.expired_screen(_proto(args[0]) if args else None)
+        if command == "ports":
+            return self.ports_screen()
+        if command == "system":
+            return self.system_screen()
+        if command == "backup":
+            return self.backup_screen()
+        if command == "dnstt":
+            return self.dnstt_screen()
+        if command == "trial":
+            if len(args) not in (1, 2):
+                raise ValueError("usage: /trial <kind> [days]")
+            return self.trial_account(
+                _proto(args[0]),
+                _number(args[1], "days", positive=True) if len(args) == 2
+                else 1)
+        if command == "delete":
+            if len(args) != 2:
+                raise ValueError("usage: /delete <kind> <name>")
+            return self.delete_confirm(_proto(args[0]), args[1])
+        if command == "addssh":
+            if len(args) not in (2, 3):
+                raise ValueError("usage: /addssh <name> <days> [sessions]")
+            password = "".join(secrets.choice(
+                string.ascii_letters + string.digits) for _ in range(16))
+            return self.create_account("ssh", {
+                "name": args[0], "password": password,
+                "days": _number(args[1], "days", positive=True),
+                "limit": _number(args[2], "limit") if len(args) == 3 else 0})
+        if command in ("addxray", "addhysteria"):
+            proto = _proto(args[0]) if command == "addxray" and args \
+                else "hysteria"
+            rest = args[1:] if command == "addxray" else args
+            if len(rest) not in (2, 3, 4) or proto not in QUOTA_PROTOS:
+                raise ValueError("usage: /addxray <kind> <name> <days> "
+                                 "[quota GB] [limit] · /addhysteria <name> "
+                                 "<days> [quota GB] [devices]")
+            password = None
+            if proto in PASSWORD_PROTOS:
+                password = "".join(secrets.choice(
+                    string.ascii_letters + string.digits)
+                    for _ in range(16))
+            return self.create_account(proto, {
+                "name": rest[0], "password": password,
+                "days": _number(rest[1], "days", positive=True),
+                "quota": _number(rest[2], "quota GB", integer=False)
+                if len(rest) >= 3 else 0,
+                "limit": _number(rest[3], "limit") if len(rest) == 4 else 0})
+        raise ValueError(f"unknown command /{command} — try /menu")
+
+    def handle_callback(self, data):
+        """(screen, flow-or-None, clear-flow)."""
+        parts = (data or "").split("|")
+        action = parts[0]
+        if action == "noop":
+            return None, None, False
+        if action == "cancel":
+            return self.dashboard(), None, True
+        if action == "menu":
+            return self.dashboard(), None, True
+        if action == "status":
+            return self.status_screen(), None, False
+        if action == "system":
+            return self.system_screen(), None, False
+        if action == "ports":
+            return self.ports_screen(), None, False
+        if action == "dnstt":
+            return self.dnstt_screen(), None, False
+        if action == "ovpnfiles":
+            return self.ovpn_files_screen(), None, False
+        if action == "backup":
+            return (self.do_backup() if len(parts) > 1
+                    else self.backup_screen()), None, False
+        if action == "online":
+            return self.online_screen(parts[1] if len(parts) > 1
+                                      else None), None, False
+        if action == "expired":
+            return self.expired_screen(parts[1] if len(parts) > 1
+                                       else None), None, False
+        if action == "all":
+            return self.all_screen(int(parts[1])), None, False
+        proto = _proto(parts[1])
+        if action == "p":
+            return self.proto_menu(proto), None, True
+        if action == "list":
+            return self.list_screen(proto, int(parts[2]), parts[3]), \
+                None, False
+        if action == "show":
+            return self.show_screen(proto, parts[2]), None, False
+        if action == "create":
+            flow = {"type": "create", "proto": proto, "step": 0,
+                    "data": {}}
+            return self.flow_screen(flow), flow, False
+        if action == "trial":
+            if len(parts) > 2:
+                return self.trial_account(proto, int(parts[2])), None, False
+            screen = (f"🎁 <b>{esc(TITLES[proto])} trial</b>\n\n"
+                      "<i>Automatic name and password.</i>\n\nHow long?",
+                      kb([btn("1 day", f"trial|{proto}|1"),
+                          btn("3 days", f"trial|{proto}|3"),
+                          btn("7 days", f"trial|{proto}|7")],
+                         [btn("⬅️ Back", f"p|{proto}")]))
+            return screen, None, False
+        if action == "del":
+            return self.delete_confirm(proto, parts[2]), None, False
+        if action == "delyes":
+            return self.do_delete(proto, parts[2]), None, False
+        if action == "ren":
+            flow = {"type": "renew", "proto": proto, "name": parts[2],
+                    "step": 0, "data": {}}
+            return self.flow_screen(flow), flow, False
+        raise ValueError("that button is out of date — tap /menu")
 
 
 # --------------------------------------------------------------------------
@@ -274,9 +1013,11 @@ def handle_command(command, args, runner=run_manage):
 # --------------------------------------------------------------------------
 
 class Telegram:
-    def __init__(self, token, opener=urllib.request.urlopen):
+    def __init__(self, token, panel=None, opener=urllib.request.urlopen):
         self._token = token
         self._opener = opener
+        self.panel = panel
+        self.flows = {}
 
     def _scrub(self, text):
         return str(text).replace(self._token, "<token>")
@@ -294,21 +1035,101 @@ class Telegram:
                 f"Telegram {method} failed: {body.get('description', body)}"))
         return body.get("result")
 
-    def send(self, chat_id, text):
-        for chunk in chunk_text(text):
-            self.call("sendMessage",
-                      {"chat_id": chat_id, "text": chunk,
-                       "disable_web_page_preview": True})
+    def _payload(self, chat_id, screen):
+        text, keyboard = screen
+        payload = {"chat_id": chat_id, "text": text[:4096],
+                   "parse_mode": "HTML", "disable_web_page_preview": True}
+        if keyboard:
+            payload["reply_markup"] = keyboard
+        return payload
 
-    def poll(self, admins, runner=run_manage):
-        """Long-poll forever. Network trouble backs off and retries; a bad
-        token is the one thing worth dying over, because retrying it for
-        a week helps nobody and systemd should show the failure."""
+    def send(self, chat_id, screen):
+        return self.call("sendMessage", self._payload(chat_id, screen))
+
+    def edit(self, chat_id, message_id, screen):
+        payload = self._payload(chat_id, screen)
+        payload["message_id"] = message_id
+        try:
+            return self.call("editMessageText", payload)
+        except Exception as exc:
+            if "message is not modified" in str(exc):
+                return None
+            return self.send(chat_id, screen)
+
+    def error_screen(self, exc):
+        return (f"🟡 <b>That did not work</b>\n\n{esc(self._scrub(exc))}",
+                kb([btn("⚡ Main menu", "menu")]))
+
+    def handle_update(self, update, admins):
+        callback = update.get("callback_query")
+        if callback:
+            sender = (callback.get("from") or {}).get("id")
+            if not is_admin(sender, admins):
+                return
+            message = callback.get("message") or {}
+            chat_id = (message.get("chat") or {}).get("id")
+            self.call("answerCallbackQuery",
+                      {"callback_query_id": callback.get("id")})
+            if chat_id is None:
+                return
+            try:
+                screen, flow, clear = self.panel.handle_callback(
+                    callback.get("data"))
+            except Exception as exc:
+                screen, flow, clear = self.error_screen(exc), None, True
+            key = (chat_id, sender)
+            if clear:
+                self.flows.pop(key, None)
+            if flow:
+                self.flows[key] = flow
+            if screen:
+                if message.get("message_id"):
+                    self.edit(chat_id, message["message_id"], screen)
+                else:
+                    self.send(chat_id, screen)
+            return
+        message = update.get("message") or {}
+        sender = (message.get("from") or {}).get("id")
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id is None or not is_admin(sender, admins):
+            return
+        text = message.get("text") or ""
+        command, args = parse_command(text)
+        key = (chat_id, sender)
+        if command is None and key in self.flows:
+            flow = self.flows[key]
+            steps = (self.panel.create_steps(flow["proto"])
+                     if flow["type"] == "create" else [])
+            is_password = bool(steps) and flow["step"] < len(steps) \
+                and steps[flow["step"]][0] == "password"
+            if is_password and message.get("message_id"):
+                with contextlib.suppress(Exception):
+                    self.call("deleteMessage",
+                              {"chat_id": chat_id,
+                               "message_id": message["message_id"]})
+            try:
+                screen, finished = self.panel.advance_flow(flow, text)
+            except Exception as exc:
+                screen, finished = self.error_screen(exc), True
+            if finished:
+                self.flows.pop(key, None)
+            self.send(chat_id, screen)
+            return
+        if command is None:
+            return
+        self.flows.pop(key, None)
+        try:
+            screen = self.panel.handle_command(command, args)
+        except Exception as exc:
+            screen = self.error_screen(exc)
+        self.send(chat_id, screen)
+
+    def poll(self, admins):
         offset, delay = None, 1
         while True:
             try:
                 payload = {"timeout": POLL_TIMEOUT,
-                           "allowed_updates": ["message"]}
+                           "allowed_updates": ["message", "callback_query"]}
                 if offset is not None:
                     payload["offset"] = offset
                 updates = self.call("getUpdates", payload,
@@ -333,27 +1154,22 @@ class Telegram:
                 continue
             for update in updates:
                 offset = update.get("update_id", offset or 0) + 1
-                message = update.get("message") or {}
-                sender = (message.get("from") or {}).get("id")
-                chat_id = (message.get("chat") or {}).get("id")
-                command, args = parse_command(message.get("text"))
-                if command is None or chat_id is None:
-                    continue
-                if not is_admin(sender, admins):
-                    continue  # silence: no hint that the bot does anything
                 try:
-                    self.send(chat_id, handle_command(command, args, runner))
-                except Exception as exc:  # one bad reply must not end the bot
+                    self.handle_update(update, admins)
+                except Exception as exc:
                     print(f"reply failed: {self._scrub(exc)}",
                           file=sys.stderr, flush=True)
 
 
 def main():
     token, admins = load_config()
-    bot = Telegram(token)
+    bot = Telegram(token, panel=Panel())
     try:
         me = bot.call("getMe")
-        print(f"vps-autoscript bot @{(me or {}).get('username', '?')} "
+        bot.call("setMyCommands", {"commands": [
+            {"command": name, "description": text}
+            for name, text in COMMANDS]})
+        print(f"vps-autoscript panel @{(me or {}).get('username', '?')} "
               f"listening for {len(admins)} admin(s)", flush=True)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403, 404):

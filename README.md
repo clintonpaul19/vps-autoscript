@@ -66,7 +66,10 @@ login, member list, quota and limits, lock, kick, expired accounts.
 - **Accounts** — you choose the username and password. Quota, IP/device
   limits, expiry, trial accounts, online users.
 - **Tools** — backup and restore, change domain, fix cert, speedtest,
-  bandwidth, ports, restart, update, uninstall, optional Telegram bot.
+  bandwidth, ports, restart, update, uninstall.
+- **Telegram panel** (optional, admins only) — buttons, not commands:
+  dashboard, every protocol, create/trial/renew/delete accounts,
+  online users, status and backup from your phone.
 - Free Let's Encrypt certificate, renewed automatically. BBR, fail2ban,
   vnStat and a firewall are set up for you.
 
