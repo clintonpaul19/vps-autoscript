@@ -152,3 +152,10 @@ version must stay open source under the same licence.
 
 Upstream tools keep their own licences: Hysteria2 is MIT, DNSTT is CC0,
 Xray and the Ubuntu packages are under their own licences.
+
+---
+
+`vps autoscript` · `xray` · `vmess` · `vless` · `trojan` · `shadowsocks` ·
+`hysteria2` · `dnstt` · `dns tunnel` · `slowdns` · `ssh websocket` ·
+`ssh payload` · `ssh tunnel` · `openvpn` · `udp gateway` · `port hopping` ·
+`telegram panel` · `ubuntu 22.04` · `free autoscript` · `no password`
