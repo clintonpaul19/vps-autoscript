@@ -145,5 +145,10 @@ Hysteria2 on UDP 53 works without these records.
 
 ## Licence
 
-No licence file yet. Upstream tools keep their own: Hysteria2 is MIT,
-DNSTT is CC0, Xray and the Ubuntu packages are under their own licences.
+Copyright (C) 2026 techclin
+
+GPLv3. See [LICENSE](LICENSE). Use it, change it, share it, but your
+version must stay open source under the same licence.
+
+Upstream tools keep their own licences: Hysteria2 is MIT, DNSTT is CC0,
+Xray and the Ubuntu packages are under their own licences.
