@@ -505,7 +505,7 @@ def _cert_days():
                 expiry = datetime.datetime.strptime(
                     " ".join(value.split()), "%b %d %H:%M:%S %Y %Z")
                 _UI_CACHE["cert_days"] = (
-                    expiry - datetime.datetime.utcnow()).days
+                    expiry - datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)).days
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
     return _UI_CACHE.get("cert_days")
