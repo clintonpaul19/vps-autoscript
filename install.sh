@@ -21,15 +21,16 @@
 # enforcement, expiry pruning, autobackup and optional daily reboot.
 #
 # Supported: Ubuntu 22.04 (fresh VPS recommended). Run as root:
-#   ./install.sh --domain vpn.example.com [--email you@example.com]
-#                [--skip-dns-check]
+#   ./install.sh
+# It asks for the domain. Automation may instead pass
+# --domain NAME [--email ADDRESS] [--skip-dns-check].
 
 set -Eeuo pipefail
 
 REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main}"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py or telegram_bot.py changes.
-MANAGE_SHA256="1340b38ec5bacf6f9e604db9f05430dd64412d6b155fe7e47ce7edcecf94eba4"
+MANAGE_SHA256="1ace7d4387c5a8d61dc454e2fc7e20d389c59a83845c91c78e19d42a3812121e"
 WS_SHA256="361dc3fa20555cf47856076dd5f22de8c5e79a939075dab6d5adaad8c78b68aa"
 TELEGRAM_SHA256="44e4eaeaf9373a2cef3ea0983e48c1a142700f75631f76e70158f5c2a4aac7e2"
 
@@ -82,11 +83,36 @@ if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "22.04" ]]; then
 fi
 log "Ubuntu 22.04 confirmed (${PRETTY_NAME})"
 
+# No editing the install command: with no arguments the domain is asked
+# for here, on the terminal even though installer output is being logged.
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+have_tty() { [[ -r /dev/tty && -w /dev/tty ]]; }
+prompt_domain() {
+    while true; do
+        printf '\nDomain pointed at this server (its A record must be this VPS): ' > /dev/tty
+        IFS= read -r DOMAIN < /dev/tty || die "no domain entered"
+        DOMAIN="${DOMAIN//[[:space:]]/}"
+        DOMAIN="${DOMAIN%.}"
+        if valid_domain "$DOMAIN"; then
+            return
+        fi
+        printf 'That does not look like a domain: %s\nTry again, for example vpn.example.com\n' "$DOMAIN" > /dev/tty
+    done
+}
 if [[ -z "$DOMAIN" ]]; then
-    read -r -p "Domain pointed at this server (A record): " DOMAIN
+    have_tty || die "no domain given and no terminal to ask on; rerun interactively or pass --domain NAME"
+    prompt_domain
+elif ! valid_domain "$DOMAIN"; then
+    if have_tty; then
+        printf 'That does not look like a domain: %s\n' "$DOMAIN" > /dev/tty
+        prompt_domain
+    else
+        die "that does not look like a domain: $DOMAIN"
+    fi
 fi
-[[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
-    || die "that does not look like a domain: $DOMAIN"
+log "Domain: $DOMAIN"
 
 # --- Packages: non-interactive, correct Ubuntu names, no full upgrade,
 # --- no timezone change --------------------------------------------------
@@ -131,17 +157,31 @@ IFACE="$(ip -4 route show default | awk '{print $5; exit}')"
 [[ -n "$IFACE" ]] || die "could not detect the default network interface"
 log "Server IPv4: $SERVER_IPV4 on $IFACE"
 
-if [[ $SKIP_DNS_CHECK -eq 0 ]]; then
+while [[ $SKIP_DNS_CHECK -eq 0 ]]; do
     mapfile -t A_RECORDS < <(dig +short A "$DOMAIN" | grep -E '^[0-9.]+$' || true)
     FOUND=0
     for record in "${A_RECORDS[@]:-}"; do
         [[ "$record" == "$SERVER_IPV4" ]] && FOUND=1
     done
-    if [[ $FOUND -eq 0 ]]; then
+    if [[ $FOUND -eq 1 ]]; then
+        log "DNS check passed: $DOMAIN -> $SERVER_IPV4"
+        break
+    fi
+    if ! have_tty; then
         die "DNS A record for $DOMAIN is '${A_RECORDS[*]:-none}', not $SERVER_IPV4. Fix DNS and wait for it to propagate, or rerun with --skip-dns-check if you know better. TLS issuance will fail until DNS is right."
     fi
-    log "DNS check passed: $DOMAIN -> $SERVER_IPV4"
-fi
+    printf '\nDNS A record for %s is %s, not this server (%s).\n' \
+        "$DOMAIN" "${A_RECORDS[*]:-none}" "$SERVER_IPV4" > /dev/tty
+    printf 'Fix the A record, then choose: [r] retry  [d] different domain  [s] skip DNS check  [q] quit: ' > /dev/tty
+    IFS= read -r DNS_CHOICE < /dev/tty || die "installation cancelled"
+    case "${DNS_CHOICE,,}" in
+        r|retry|"") ;;
+        d|different) prompt_domain ;;
+        s|skip) SKIP_DNS_CHECK=1; warn "DNS check skipped at the operator's request; TLS will fail if DNS is wrong" ;;
+        q|quit) die "installation cancelled; fix DNS and rerun ./install.sh" ;;
+        *) printf 'Please enter r, d, s or q.\n' > /dev/tty ;;
+    esac
+done
 
 # --- Firewall, before anything else listens. SSH is allowed first, the
 # --- rules are complete before UFW is switched on, and established
@@ -394,10 +434,12 @@ server {
     location /.well-known/acme-challenge/ { try_files \$uri =404; }
     location / { try_files \$uri \$uri/ =404; }
 
-    # Unguessable path, no listing: a client file is reachable only by
-    # someone who was given its full URL.
+    # Unguessable token path. A generated index.html (not autoindex)
+    # makes the directory URL on account cards list the profiles;
+    # without it nginx answers 403 even though the files exist.
     location /clients-$DOWNLOAD_TOKEN/ {
         alias $STATE_DIR/clients/;
+        index index.html;
         autoindex off;
         add_header Cache-Control "no-store";
     }
@@ -912,33 +954,11 @@ EOF
 write_openvpn tcp 10.8.0.0
 write_openvpn udp 10.9.0.0
 
-for proto in tcp udp; do
-    {
-        cat <<EOF
-client
-dev tun
-proto $proto
-remote $DOMAIN 1194
-resolv-retry infinite
-nobind
-persist-key
-persist-tun
-remote-cert-tls server
-auth-user-pass
-data-ciphers AES-256-GCM:AES-128-GCM
-auth SHA256
-verb 3
-<ca>
-EOF
-        cat /etc/openvpn/server/ca.crt
-        echo "</ca>"
-        echo "<tls-crypt>"
-        cat /etc/openvpn/server/ta.key
-        echo "</tls-crypt>"
-    } > "$STATE_DIR/clients/client-${proto}.ovpn"
-    # Readable by nginx through the tokenised path, by nobody else.
-    chown root:www-data "$STATE_DIR/clients/client-${proto}.ovpn"
-    chmod 640 "$STATE_DIR/clients/client-${proto}.ovpn"
+# One generator, shared with account creation, writes client-tcp.ovpn,
+# client-udp.ovpn and the download index.html.
+"$LIB_DIR/manage.py" refresh-openvpn-clients
+for f in client-tcp.ovpn client-udp.ovpn index.html; do
+    [[ -s "$STATE_DIR/clients/$f" ]] || die "OpenVPN download $f missing/empty"
 done
 
 # NAT for OpenVPN and for iodine if it is ever set up. Idempotent, run on
@@ -1324,6 +1344,14 @@ for tls_file in fullchain.pem privkey.pem haproxy.pem; do
         printf '  ok      TLS %s\n' "$tls_file"
     else
         printf '  FAILED  TLS %s missing/empty\n' "$tls_file"; FAILED=1
+    fi
+done
+
+for download in client-tcp.ovpn client-udp.ovpn index.html; do
+    if [[ -s "$STATE_DIR/clients/$download" ]]; then
+        printf '  ok      OpenVPN download %s\n' "$download"
+    else
+        printf '  FAILED  OpenVPN download %s missing/empty\n' "$download"; FAILED=1
     fi
 done
 

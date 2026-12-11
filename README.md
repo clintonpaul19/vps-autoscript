@@ -40,14 +40,15 @@ Fresh Ubuntu 22.04 VPS, root, domain A record already pointing at the
 server IPv4:
 
 ```bash
-apt-get update -y && apt-get install -y wget
-wget https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main/install.sh
-chmod +x install.sh
-./install.sh --domain vpn.example.com
+apt-get update -y && apt-get install -y wget && wget -O install.sh https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main/install.sh && chmod +x install.sh && ./install.sh
 ```
 
-Optional `--email`, `--skip-dns-check`. Components are fetched from this
-repo and sha256-verified against hashes pinned in `install.sh`.
+Nothing to edit before pasting: the installer asks for the domain,
+validates it, and if DNS is not pointing at the server yet lets you
+retry, enter a different domain, skip the check, or quit. Automation
+can still pass `--domain NAME`, plus optional `--email` and
+`--skip-dns-check`. Components are fetched from this repo and
+sha256-verified against hashes pinned in `install.sh`.
 Then run `menu`.
 
 ## Services and ports
@@ -116,7 +117,17 @@ days left, live service lights and account counts — over boxed,
 colourised submenus for SSH, VMess, VLESS, Trojan, Shadowsocks,
 OpenVPN/UDP, accounts, system tools, backup and Telegram. Account
 creation prints a screenshot-ready card with every port, path, link,
-quota and expiry; links are left unwrapped so they copy cleanly. It fits
+quota and expiry; links are left unwrapped so they copy cleanly. SSH and
+OpenVPN account creation asks for the username and password you choose —
+it never silently invents a password (only the clearly labelled trial
+accounts are automatic). Trojan and Shadowsocks also ask, with blank
+clearly meaning "generate a random one"; VMess/VLESS use generated
+UUIDs. The OpenVPN card shows a working unguessable download page plus
+direct UDP and TCP `.ovpn` URLs, regenerated whenever an account is
+created. A green service dot means functional, not just systemd-active:
+every required unit is active and every key TCP/UDP port for that
+service is listening (fail2ban's control socket and vnStat's database
+stand in for ports they do not have); amber is partial and red is down. It fits
 80 columns down to phone SSH widths, honours `NO_COLOR`, and caches slow
 lookups (city/ISP refreshes in the background at most weekly;
 `VPS_AUTOSCRIPT_NO_GEO=1` switches it off). Everything is also a

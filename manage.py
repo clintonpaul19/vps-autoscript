@@ -35,6 +35,7 @@ import argparse
 import base64
 import datetime
 import getpass
+import grp
 import hashlib
 import ipaddress
 import json
@@ -84,6 +85,8 @@ REPO_RAW = os.environ.get(
 OPENVPN_STATUS_LOGS = os.environ.get(
     "VPS_AUTOSCRIPT_OPENVPN_STATUS",
     "/var/log/openvpn-tcp-status.log,/var/log/openvpn-udp-status.log").split(",")
+OPENVPN_SERVER_DIR = os.environ.get("VPS_AUTOSCRIPT_OPENVPN_DIR",
+                                    "/etc/openvpn/server")
 
 SS_METHOD = "aes-256-gcm"
 PROTOCOLS = {
@@ -504,35 +507,52 @@ def _vnstat_totals():
     return totals
 
 
-# (label, units that must all be active, units of which any one counts)
+# (label, units that must all be active, units of which any one counts,
+#  (protocol, port) sockets that must all be listening, runtime files that
+#  must exist for daemons with no client port)
 _STATUS_GROUPS = [
-    ("HAProxy", ("haproxy",), ()),
-    ("nginx", ("nginx",), ()),
-    ("Xray", ("xray",), ()),
-    ("SSH", ("ssh",), ()),
-    ("Dropbear", ("dropbear",), ()),
-    ("WebSocket", ("ssh-ws", "ovpn-ws"), ()),
+    ("HAProxy", ("haproxy",), (),
+     tuple(("tcp", n) for n in (80, 443, 2087, 2096, 8080, 8443, 8880)), ()),
+    ("nginx", ("nginx",), (), (("tcp", 2053), ("tcp", 10080)), ()),
+    ("Xray", ("xray",), (),
+     tuple(("tcp", n) for n in (8388, 10001, 10002, 10003, 10004, 10005,
+                                10006, 10007, 10085)) + (("udp", 8388),), ()),
+    ("SSH", ("ssh",), (), tuple(("tcp", n) for n in (22, 2222, 2223)), ()),
+    ("Dropbear", ("dropbear",), (), (("tcp", 109), ("tcp", 143)), ()),
+    ("WebSocket", ("ssh-ws", "ovpn-ws"), (),
+     (("tcp", 10012), ("tcp", 10015)), ()),
     ("OpenVPN", ("openvpn-server@server-tcp", "openvpn-server@server-udp"),
-     ()),
+     (), (("tcp", 1194), ("udp", 1194)), ()),
     ("UDP gw", ("vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
-                "vps-autoscript-udpgw@7300"), ()),
-    ("SSH-SSL", (), ("vps-autoscript-stunnel", "stunnel4", "stunnel")),
-    ("SOCKS5", ("danted",), ()),
-    ("Fail2ban", ("fail2ban",), ()),
-    ("vnStat", ("vnstat",), ()),
+                "vps-autoscript-udpgw@7300"), (),
+     tuple(("tcp", n) for n in (7100, 7200, 7300)), ()),
+    ("SSH-SSL", (), ("vps-autoscript-stunnel", "stunnel4", "stunnel"),
+     (("tcp", 445), ("tcp", 777)), ()),
+    ("SOCKS5", ("danted",), (), (("tcp", 1080),), ()),
+    # No client port: the control socket proves fail2ban is serving, and
+    # vnStat's database proves its daemon has somewhere live to record.
+    ("Fail2ban", ("fail2ban",), (), (), ("/run/fail2ban/fail2ban.sock",)),
+    ("vnStat", ("vnstat",), (), (), ("/var/lib/vnstat/vnstat.db",)),
 ]
 
 
 def _service_states():
-    """{label: True/False/None} from ONE systemctl call, not twelve."""
+    """{label: 'green'/'amber'/'red'/None}.
+
+    Green is functional, not merely a systemd word: every required unit
+    must be active AND every key TCP/UDP socket for that service must be
+    listening (or, for fail2ban/vnStat, its runtime socket/database must
+    exist). Amber means something is up but the full check does not pass;
+    red means none of it is up. One systemctl call plus one /proc socket
+    scan keeps this fast on a 1 vCPU box.
+    """
     if TEST_MODE or not shutil.which("systemctl"):
-        return {label: None for label, _a, _b in _STATUS_GROUPS}
+        return {label: None for label, *_rest in _STATUS_GROUPS}
     if time.time() - _UI_CACHE.get("services_at", 0) < 5:
         return _UI_CACHE["services"]
     units = []
-    for _label, required, any_of in _STATUS_GROUPS:
+    for _label, required, any_of, _ports, _files in _STATUS_GROUPS:
         units += [u for u in required + any_of if u not in units]
-    active = {}
     try:
         result = subprocess.run(["systemctl", "is-active", *units],
                                 capture_output=True, text=True, timeout=5)
@@ -542,14 +562,21 @@ def _service_states():
                   for i, unit in enumerate(units)}
     except (OSError, subprocess.TimeoutExpired):
         active = {unit: False for unit in units}
+    listening = listening_ports()
     states = {}
-    for label, required, any_of in _STATUS_GROUPS:
-        states[label] = (all(active.get(u) for u in required)
-                         and (not any_of or any(active.get(u)
-                                                for u in any_of)))
+    for label, required, any_of, ports, files in _STATUS_GROUPS:
+        units_ok = (all(active.get(u) for u in required)
+                    and (not any_of or any(active.get(u) for u in any_of)))
+        ports_ok = all(port in listening[proto] for proto, port in ports)
+        files_ok = all(os.path.exists(path) for path in files)
+        something_up = (any(active.get(u) for u in required + any_of)
+                        or any(port in listening[proto]
+                               for proto, port in ports)
+                        or any(os.path.exists(path) for path in files))
+        states[label] = ("green" if units_ok and ports_ok and files_ok
+                         else "amber" if something_up else "red")
     _UI_CACHE["services"], _UI_CACHE["services_at"] = states, time.time()
     return states
-
 
 def _account_counts(state):
     counts = {"ssh": len(state["ssh"])}
@@ -658,10 +685,11 @@ def _dashboard(state, width=None):
 
     states = _service_states()
     cells = []
-    for label, _req, _any in _STATUS_GROUPS:
+    for label, *_rest in _STATUS_GROUPS:
         state_up = states.get(label)
         dot = (_dim("○") if state_up is None
-               else _good("●") if state_up else _bad("●"))
+               else _good("●") if state_up == "green"
+               else _warn("●") if state_up == "amber" else _bad("●"))
         cells.append(f"{dot} {label}")
     per_row = 4 if width >= 74 else 3 if width >= 58 else 2
     cell_width = (width - 4) // per_row
@@ -1058,6 +1086,83 @@ def download_url(state):
     return f"https://{state['domain']}/clients-{token}/"
 
 
+
+def ensure_openvpn_client_files(state):
+    """(Re)write the shared .ovpn files and their download index.
+
+    The token directory deliberately has nginx autoindex off, so the
+    directory URL shown to customers needs a real index.html; without
+    one nginx correctly answers 403 even though the files exist. Account
+    creation and the Client files screen call this, so a missing/stale
+    index or profile repairs itself instead of waiting for a reinstall.
+    """
+    ca_path = os.path.join(OPENVPN_SERVER_DIR, "ca.crt")
+    ta_path = os.path.join(OPENVPN_SERVER_DIR, "ta.key")
+    if not (os.path.isfile(ca_path) and os.path.isfile(ta_path)):
+        if TEST_MODE:
+            return []
+        die("OpenVPN PKI is missing (ca.crt/ta.key); rerun the installer "
+            "to repair OpenVPN before creating this account")
+    with open(ca_path, encoding="utf-8") as fh:
+        ca = fh.read().strip()
+    with open(ta_path, encoding="utf-8") as fh:
+        ta = fh.read().strip()
+    if not ca or not ta:
+        die("OpenVPN PKI is empty (ca.crt/ta.key); rerun the installer")
+    directory = os.path.join(ETC_DIR, "clients")
+    os.makedirs(directory, exist_ok=True)
+    written = []
+    for proto in ("tcp", "udp"):
+        content = f"""client
+dev tun
+proto {proto}
+remote {state['domain']} 1194
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+auth-user-pass
+data-ciphers AES-256-GCM:AES-128-GCM
+auth SHA256
+verb 3
+<ca>
+{ca}
+</ca>
+<tls-crypt>
+{ta}
+</tls-crypt>
+"""
+        path = os.path.join(directory, f"client-{proto}.ovpn")
+        atomic_write(path, content, 0o640)
+        written.append(path)
+    index = os.path.join(directory, "index.html")
+    atomic_write(index, """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenVPN client files</title></head>
+<body><h1>OpenVPN client files</h1>
+<p>Download a profile, import it into your OpenVPN app, then sign in
+with the username and password you were given.</p>
+<ul>
+<li><a href="client-udp.ovpn" download>client-udp.ovpn</a> (UDP 1194, recommended)</li>
+<li><a href="client-tcp.ovpn" download>client-tcp.ovpn</a> (TCP 1194)</li>
+</ul></body></html>
+""", 0o640)
+    written.append(index)
+    # nginx workers read through the unguessable token path; nobody else.
+    try:
+        gid = grp.getgrnam("www-data").gr_gid
+    except KeyError:
+        gid = None
+    if gid is not None and os.geteuid() == 0:
+        os.chown(directory, 0, gid)
+        for path in written:
+            os.chown(path, 0, gid)
+    os.chmod(directory, 0o750)
+    return written
+
+
 def account_line(kind, acct):
     bits = [f"{kind:<12} {acct['name']}  expires {acct['expiry']}"]
     if acct.get("quota_bytes"):
@@ -1202,8 +1307,15 @@ def show_ssh(state, acct, password=None, created=False):
                _detail_rows(pairs, width), width, style="double")
     url = download_url(state)
     if url:
+        try:
+            ensure_openvpn_client_files(state)
+        except ManageError as exc:
+            print(_warn(f"\n  OpenVPN client files unavailable: {exc}"))
+            return
         print(f"\n  {_accent('▸')} {_head('OpenVPN client files')}")
         print(url)
+        print(url + "client-udp.ovpn")
+        print(url + "client-tcp.ovpn")
 
 
 def show_account(state, kind, name):
@@ -1271,14 +1383,26 @@ def list_accounts(state, brief=False):
 # Account operations
 # --------------------------------------------------------------------------
 
-def add_xray(state, proto, name, days, quota_gb=0, ip_limit=0):
+def check_password(password, system_account=False):
+    if not password:
+        die("password must not be empty")
+    if "\n" in password or "\r" in password or (system_account and ":" in password):
+        die("password must not contain a newline"
+            + (" or colon" if system_account else ""))
+    return password
+
+
+def add_xray(state, proto, name, days, quota_gb=0, ip_limit=0, password=None):
     proto = normalize_kind(proto)
     if proto == "ssh":
         die("use add-ssh for SSH accounts")
     check_name(name)
     if find_account(state, proto, name, required=False):
         die(f"{proto} account {name!r} already exists")
-    acct = {"protocol": proto, "name": name, "secret": new_secret(proto),
+    if password and proto in ("vmess", "vless"):
+        die(f"{proto} uses a generated UUID, not a password")
+    secret = check_password(password) if password else new_secret(proto)
+    acct = {"protocol": proto, "name": name, "secret": secret,
             "expiry": expiry_date(days),
             **new_account_fields(quota_gb, ip_limit)}
     state["xray"].append(acct)
@@ -1302,7 +1426,9 @@ def add_ssh(state, name, days, password=None, ip_limit=0):
         except KeyError:
             pass
     expiry = expiry_date(days)
+    ensure_openvpn_client_files(state)
     password = password or secrets.token_urlsafe(12)
+    check_password(password, system_account=True)
     system_run(["useradd", "-M", "-N", "-s", "/bin/false", "-e", expiry,
                 "-G", "vps-tunnel", name])
     system_run(["chpasswd"], input=f"{name}:{password}\n", text=True)
@@ -3123,6 +3249,51 @@ def _ask_kind(label="kind (ssh/vmess/vless/trojan/shadowsocks)"):
     return normalize_kind(_ask(label))
 
 
+
+def _ask_username(state, kind):
+    while True:
+        name = _ask("username")
+        try:
+            check_name(name)
+            if kind == "ssh" and name == "root":
+                die("refusing to manage the root account")
+            if find_account(state, kind, name, required=False):
+                die(f"{kind} account {name!r} already exists")
+            if kind == "ssh" and not TEST_MODE:
+                try:
+                    pwd.getpwnam(name)
+                except KeyError:
+                    pass
+                else:
+                    die(f"system user {name!r} already exists")
+            return name
+        except ManageError as exc:
+            print(_warn(f"  {exc} — try again"))
+
+
+def _ask_password(system_account=False, optional=False):
+    """The seller chooses it. Visible on purpose: it is printed on the
+    customer card seconds later, and a hidden prompt only buys typos."""
+    label = ("password (blank = generate a random one)" if optional
+             else "password (your choice)")
+    while True:
+        answer = _ask(label)
+        if not answer and optional:
+            return None
+        try:
+            return check_password(answer, system_account=system_account)
+        except ManageError as exc:
+            print(_warn(f"  {exc} — try again"))
+
+
+def _create_ssh_account(state):
+    name = _ask_username(state, "ssh")
+    password = _ask_password(system_account=True)
+    days = _ask_int("days", 30)
+    add_ssh(state, name, days, password=password,
+            ip_limit=_ask_int("session limit (0 = unlimited)", 0))
+
+
 def _pause():
     try:
         input(_dim("\n  press Enter to return "))
@@ -3186,15 +3357,19 @@ def _protocol_menu(state, kind):
     limit_label = "session limit" if is_ssh else "IP limit"
 
     def create():
-        name = _ask("username")
-        days = _ask_int("days", 30)
         if is_ssh:
-            add_ssh(state, name, days,
-                    ip_limit=_ask_int(f"{limit_label} (0 = unlimited)", 0))
-        else:
-            add_xray(state, kind, name, days,
-                     quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
-                     ip_limit=_ask_int("IP limit (0 = unlimited)", 0))
+            _create_ssh_account(state)
+            return
+        name = _ask_username(state, kind)
+        # Trojan/Shadowsocks have a human password, so the seller gets to
+        # choose it; VMess/VLESS identities are UUIDs and stay generated.
+        password = (_ask_password(optional=True)
+                    if kind in ("trojan", "shadowsocks") else None)
+        days = _ask_int("days", 30)
+        add_xray(state, kind, name, days,
+                 quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+                 ip_limit=_ask_int("IP limit (0 = unlimited)", 0),
+                 password=password)
 
     def make_trial():
         days = _ask_int("days", 1)
@@ -3212,7 +3387,7 @@ def _protocol_menu(state, kind):
 
     entries = [
         ("Create account", "", create),
-        ("Trial account", "random name", make_trial),
+        ("Trial account", "auto name + password" if is_ssh else "auto name + secret", make_trial),
         ("Renew account", "", lambda: renew(
             state, kind, _ask("username"), _ask_int("extra days", 30),
             reset_usage=_ask("reset usage? (y/N)").lower() == "y")),
@@ -3241,15 +3416,20 @@ def _protocol_menu(state, kind):
 
 def _openvpn_menu(state):
     def client_files():
+        ensure_openvpn_client_files(state)
         url = download_url(state)
-        print(f"  OpenVPN client files:\n{url}" if url else
-              "  no download token on this server yet")
+        if not url:
+            print("  no download token on this server yet")
+            return
+        print("  OpenVPN client files:")
+        print(url)
+        print(url + "client-udp.ovpn")
+        print(url + "client-tcp.ovpn")
 
     entries = [
-        ("Create SSH/OpenVPN account", "", lambda: add_ssh(
-            state, _ask("username"), _ask_int("days", 30),
-            ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
-        ("Trial account", "", lambda: trial(
+        ("Create SSH/OpenVPN account", "your username + password",
+         lambda: _create_ssh_account(state)),
+        ("Trial account", "auto name + password", lambda: trial(
             state, "ssh", _ask_int("days", 1),
             ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
         ("Renew account", "", lambda: renew(
@@ -3438,6 +3618,7 @@ def build_parser():
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("render"); p.add_argument("--no-restart",
                                                  action="store_true")
+    sub.add_parser("refresh-openvpn-clients")
     p = sub.add_parser("list"); p.add_argument("--brief", action="store_true")
     p = sub.add_parser("show"); p.add_argument("kind"); p.add_argument("name")
     p = sub.add_parser("add-ssh"); p.add_argument("name")
@@ -3445,6 +3626,7 @@ def build_parser():
     limits(p, quota=False)
     p = sub.add_parser("add-xray"); p.add_argument("protocol")
     p.add_argument("name"); p.add_argument("days", type=int); limits(p)
+    p.add_argument("--password", help="Trojan/Shadowsocks password of your choice; blank/omitted generates one")
     p = sub.add_parser("trial"); p.add_argument("kind")
     p.add_argument("days", type=int, nargs="?", default=1); limits(p)
     p = sub.add_parser("delete"); p.add_argument("kind"); p.add_argument("name")
@@ -3536,6 +3718,9 @@ def main(argv=None):
         interactive(state)
     elif command == "render":
         render_xray(state, restart=not args.no_restart)
+    elif command == "refresh-openvpn-clients":
+        for path in ensure_openvpn_client_files(state):
+            print(path)
     elif command == "list":
         list_accounts(state, brief=args.brief)
     elif command == "show":
@@ -3544,7 +3729,7 @@ def main(argv=None):
         add_ssh(state, args.name, args.days, args.password, args.ip_limit)
     elif command == "add-xray":
         add_xray(state, args.protocol, args.name, args.days,
-                 args.quota_gb, args.ip_limit)
+                 args.quota_gb, args.ip_limit, password=args.password)
     elif command == "trial":
         trial(state, args.kind, args.days, args.quota_gb, args.ip_limit)
     elif command == "delete":
