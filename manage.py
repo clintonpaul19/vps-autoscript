@@ -86,6 +86,7 @@ TLS_REFRESH = os.environ.get(
 WEBROOT = os.environ.get("VPS_AUTOSCRIPT_WEBROOT", "/var/www/html")
 SYSTEMD_DIR = os.environ.get("VPS_AUTOSCRIPT_SYSTEMD_DIR", "/etc/systemd/system")
 SHADOW_PATH = os.environ.get("VPS_AUTOSCRIPT_SHADOW", "/etc/shadow")
+AUTH_LOG = os.environ.get("VPS_AUTOSCRIPT_AUTH_LOG", "/var/log/auth.log")
 SLOWDNS_SETUP = os.environ.get(
     "VPS_AUTOSCRIPT_SLOWDNS_SETUP",
     "/usr/local/lib/vps-autoscript/slowdns-setup.sh")
@@ -2058,16 +2059,53 @@ def online_ips(acct, log_seen=None):
     return set(log_seen.get(label, ()))
 
 
+
+def _dropbear_session_users(log_path=None):
+    """{pid: username} from Dropbear auth log lines.
+
+    Dropbear forwarding children stay root, so process ownership cannot
+    identify the account. Its log can: a successful auth line names the
+    user for that child pid, and an exit line clears it. Only a bounded
+    tail is read, falling back to the journal when there is no auth log.
+    """
+    log_path = AUTH_LOG if log_path is None else log_path
+    text = ""
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 2000000))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        if not TEST_MODE:
+            try:
+                text = subprocess.run(
+                    ["journalctl", "-u", "dropbear", "-n", "5000",
+                     "--no-pager"],
+                    capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                text = ""
+    users = {}
+    for line in text.splitlines():
+        m = re.search(r"dropbear\[(\d+)\]:.*auth succeeded for '([^']+)'", line)
+        if m:
+            users[int(m.group(1))] = m.group(2)
+            continue
+        m = re.search(r"dropbear\[(\d+)\]: Exit", line)
+        if m:
+            users.pop(int(m.group(1)), None)
+    return users
+
+
 def ssh_sessions(proc_root="/proc"):
     """{username: [(pid, start_ticks, comm)]} for tunnel session processes.
 
-    A session is a process owned by the tunnel user itself running sshd or
-    dropbear: OpenSSH's per-connection child drops to the user after auth
-    (the root-owned [priv] monitor is a different process and is not
-    counted), and so does Dropbear's. Tunnel users have /bin/false, so
-    there is no shell to count instead.
+    OpenSSH children drop to the tunnel user after auth, so ownership
+    identifies them. Dropbear forwarding children stay root, so they are
+    matched to accounts through Dropbear's auth log instead; the listener
+    never authenticates, so it is never counted.
     """
     sessions = {}
+    dropbear_users = None
     try:
         pids = [p for p in os.listdir(proc_root) if p.isdigit()]
     except OSError:
@@ -2091,12 +2129,19 @@ def ssh_sessions(proc_root="/proc"):
                 start = int(stat[stat.rindex(")") + 2:].split()[19])
         except (OSError, ValueError, IndexError):
             continue
-        if uid is None or uid < 1000:
+        if uid is not None and uid >= 1000:
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                continue
+        elif comm == "dropbear":
+            if dropbear_users is None:
+                dropbear_users = _dropbear_session_users()
+            name = dropbear_users.get(int(pid))
+            if not name:
+                continue
+        else:
             continue  # root monitors and system users are never sessions
-        try:
-            name = pwd.getpwuid(uid).pw_name
-        except KeyError:
-            continue
         sessions.setdefault(name, []).append((int(pid), start, comm))
     return sessions
 
