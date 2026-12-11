@@ -14,7 +14,7 @@ environment (the SSH names are kept as a fallback for old units):
   WS_LISTEN_HOST / WS_LISTEN_PORT     where to listen
   WS_UPSTREAM_HOST / WS_UPSTREAM_PORT plain TCP service behind it
 
-  ssh-ws:  127.0.0.1:10015 -> 127.0.0.1:22   (OpenSSH)
+  ssh-ws:  127.0.0.1:10015 -> 127.0.0.1:143  (Dropbear)
   ovpn-ws: 127.0.0.1:10012 -> 127.0.0.1:1194 (OpenVPN TCP)
 
 Two client styles are supported after the optional PROXY header:
@@ -42,7 +42,7 @@ def _setting(new_name, old_name, default):
 LISTEN = (_setting("WS_LISTEN_HOST", "SSH_WS_LISTEN", "127.0.0.1"),
           int(_setting("WS_LISTEN_PORT", "SSH_WS_PORT", "10015")))
 UPSTREAM = (_setting("WS_UPSTREAM_HOST", "SSH_WS_UPSTREAM", "127.0.0.1"),
-            int(_setting("WS_UPSTREAM_PORT", "SSH_WS_UPSTREAM_PORT", "22")))
+            int(_setting("WS_UPSTREAM_PORT", "SSH_WS_UPSTREAM_PORT", "143")))
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # 12-byte signature that starts every PROXY protocol v2 header.
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"

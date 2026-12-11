@@ -18,7 +18,7 @@ Layout this file expects (created by install.sh):
            /ovpn-ws 10012); ACME and the tokenised downloads go to nginx
            on 127.0.0.1:10080, and every other payload, however malformed
            or pipelined, goes to the SSH payload proxy on 10016, which
-           answers one 101 and bridges OpenSSH.
+           answers one 101 and bridges Dropbear (143).
   nginx    gRPC over TLS on 2053 (/vmess-grpc 10005, /vless-grpc 10006,
            /trojan-grpc 10007), ACME webroot and client downloads.
   Xray     the inbounds above, Shadowsocks direct on 8388 (TCP/UDP), and
@@ -29,7 +29,7 @@ Layout this file expects (created by install.sh):
            to 443 for port hopping, and a UDP 53 multiplexer sending
            non-DNS traffic to Hysteria and DNSTT TXT queries for the
            delegated zone to dnstt-server on 127.0.0.1:10053, whose
-           upstream is SSH on 127.0.0.1:22. Hysteria's stats API is
+           upstream is Dropbear on 127.0.0.1:143. Hysteria's stats API is
            loopback-only on 127.0.0.1:10014.
 
 Environment overrides (used by the local tests, harmless in production):
@@ -3099,7 +3099,7 @@ PORT_TABLE = [
     ("udp", "53", "UDP 53 multiplexer: Hysteria, plus DNSTT TXT if set up"),
     ("udp", "443", "Hysteria2 direct (QUIC)"),
     ("udp", "20000-30000", "Hysteria2 port hopping (iptables redirect)"),
-    ("udp", "127.0.0.1:10053", "DNSTT server, upstream SSH 22 (loopback)"),
+    ("udp", "127.0.0.1:10053", "DNSTT server, upstream Dropbear 143 (loopback)"),
     ("tcp", "127.0.0.1:10014", "Hysteria stats API (loopback only)"),
 ]
 
@@ -3756,12 +3756,12 @@ def update_script(state, yes=False):
                 "--skip-dns-check"])
 
 
-# --- DNSTT (DNS tunnel to SSH) and the UDP 53 multiplexer ------------------
+# --- DNSTT (DNS tunnel to Dropbear) and the UDP 53 multiplexer ------------------
 #
 # UDP 53 belongs to the multiplexer, not to any one tunnel: non-DNS
 # traffic goes to Hysteria on 127.0.0.1:443, and TXT queries under the
 # delegated DNSTT zone go to dnstt-server on 127.0.0.1:10053, whose
-# upstream is SSH on 127.0.0.1:22. So DNSTT can be set up and taken away
+# upstream is Dropbear on 127.0.0.1:143. So DNSTT can be set up and taken away
 # without touching Hysteria on 53, and iodine SlowDNS cannot share the
 # port with either of them. DNSTT is slow and needs real NS delegation;
 # nothing here can create those records at the registrar.
@@ -3849,7 +3849,7 @@ def _print_dnstt_records(ns, tns, ip, pubkey):
           f"{ns})")
     print(f"DNSTT domain: {ns}")
     print(f"public key:   {pubkey or 'missing'}")
-    print("upstream:     SSH on 127.0.0.1:22")
+    print("upstream:     Dropbear on 127.0.0.1:143")
     print("client: run dnstt-client against a DNS resolver on UDP 53 "
           "with this domain and public key, listening locally (say "
           "127.0.0.1:1080), then SSH to that local port with an ordinary "
@@ -3977,7 +3977,7 @@ def dnstt(state, action, ns=None, tns=None):
                 die(f"{unit} is not active after DNSTT setup; "
                     f"see: journalctl -u {unit}")
     print(f"DNSTT up on 127.0.0.1:10053 behind the UDP 53 multiplexer, "
-          f"upstream SSH 127.0.0.1:22. It answers nothing until these "
+          f"upstream Dropbear 127.0.0.1:143. It answers nothing until these "
           f"records exist and have propagated:")
     _print_dnstt_records(ns, tns, ip, pubkey)
 

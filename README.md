@@ -71,11 +71,11 @@ Then run `menu`.
 |---|---|
 | HAProxy TLS front | 443, 8443, 2096, 2087 (TCP mode) — reserved paths `/vmess` `/vless` `/trojan` `/ss` `/ssh-ws` `/ovpn-ws`, **any other payload to SSH** |
 | HAProxy HTTP / non-TLS WS | 80, 8080, 8880 — same, plus ACME and client downloads |
-| SSH payload proxy | 127.0.0.1:10016 behind HAProxy — any injector payload, one 101, raw SSH |
+| SSH payload proxy | 127.0.0.1:10016 behind HAProxy — any injector payload, one 101, raw SSH to Dropbear 143 |
 | Xray gRPC TLS (nginx) | 2053 — `vmess-grpc`, `vless-grpc`, `trojan-grpc` |
 | Shadowsocks direct | 8388 TCP/UDP, aes-256-gcm, multi-user |
 | OpenSSH | 22, 2222, 2223 (root login left as found) |
-| Dropbear | 109, 143 |
+| Dropbear | 109, 143 (no root login; upstream for payload, SSH-WS, SSH-SSL and DNSTT) |
 | SSH over SSL (stunnel) | 445, 777 |
 | SOCKS5 (Dante, tunnel users only) | 1080 |
 | OpenVPN | TCP/UDP 1194, local PKI, PAM, WS at `/ovpn-ws`, .ovpn downloads under a random token path |
@@ -83,7 +83,7 @@ Then run `menu`.
 | Hysteria2 direct | 443/UDP (QUIC; TCP 443 stays HAProxy) |
 | Hysteria2 port hopping | 20000–30000/UDP redirected to 443 (iptables NAT, reapplied on boot) |
 | UDP 53 multiplexer | 53/UDP on the interface address — QUIC to Hysteria2, DNSTT-zone TXT to DNSTT, other DNS dropped |
-| DNSTT (optional) | 127.0.0.1:10053 behind the multiplexer, upstream SSH 22 — after `menu dnstt setup` |
+| DNSTT (optional) | 127.0.0.1:10053 behind the multiplexer, upstream Dropbear 143 — after `menu dnstt setup` |
 | Hysteria2 stats API | 127.0.0.1:10014, loopback only |
 | SlowDNS (iodine) | retired — UDP 53 is the multiplexer; setup refuses while it exists |
 | Xray API / backends | loopback only |
@@ -103,7 +103,7 @@ ACME and the tokenised download path (matched generically; the token is
 never written into the 0644 HAProxy config), and sends **everything else**
 to `ssh_payload_proxy.py`. That absorbs whatever the app sent and answers
 exactly one `101 Switching Protocols` (with a correct
-`Sec-WebSocket-Accept` if a key was present), then bridges raw OpenSSH.
+`Sec-WebSocket-Accept` if a key was present), then bridges raw SSH to Dropbear.
 So on 443/8443/2096/2087 (TLS, any SNI) and 80/8080/8880 (plain), all of
 these work with an ordinary SSH account:
 
@@ -114,7 +114,7 @@ these work with an ordinary SSH account:
 - one header block or several pipelined back to back with different hosts
   in each — DarkTunnel, HTTP Injector, HTTP Custom and Napsternet style,
   e.g. `GET / HTTP/1.1[crlf]Host: a.example[crlf][crlf]X / HTTP/1.1[crlf]Host: [host][crlf][crlf]GET /anything HTTP/1.1[crlf]Host: b.example[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]`,
-  and blocks that only arrive after the 101 are dropped before sshd;
+  and blocks that only arrive after the 101 are dropped before Dropbear;
 - no payload at all: a bare SSH banner, or silence while waiting for the
   server banner (that one waits out HAProxy's 5-second inspect delay).
 
@@ -124,8 +124,8 @@ their meanings, so a payload *starting* on `/vless` goes to Xray, not SSH
 pipelined blocks when it is not). A payload is answered once, so an app
 mode that insists on a separate reply per split block before it will start
 SSH may still stall. The opening payload is bounded (64 KiB, 5 s), the
-upstream is fixed at loopback OpenSSH — never an open proxy — and, as with
-SSH-WS, sshd sees these logins from loopback. Unknown HTTP no longer gets
+upstream is fixed at loopback Dropbear — never an open proxy — and, as with
+SSH-WS, Dropbear sees these logins from loopback. Unknown HTTP no longer gets
 a web page on these ports: it gets a 101 and an SSH banner. HAProxy also
 no longer adds `X-Real-IP`, so nginx's log shows loopback for ACME and
 downloads; HAProxy's TCP log has the real client.
@@ -176,7 +176,7 @@ NS   t.<domain>    ->  tns.<domain>
 (no AAAA for either name, nothing else under `t.<domain>`), then run
 `menu dnstt setup` (`--ns`/`--tns` for other names). It generates the
 keypair once, points the multiplexer zone at it, starts dnstt-server with
-SSH on 127.0.0.1:22 as the upstream, and prints the exact records and public
+Dropbear on 127.0.0.1:143 as the upstream, and prints the exact records and public
 key. `menu dnstt status` / `menu dnstt disable` do what they say; disabling
 clears the zone and leaves Hysteria2 on 53 untouched. A reinstall preserves
 an existing multiplexer zone and keypair. Clients run dnstt-client against a

@@ -26,9 +26,9 @@ So the rule here is deliberately not HTTP parsing at all:
   * if anything preceded the banner, answer exactly one clean
     "101 Switching Protocols" (with a correct Sec-WebSocket-Accept
     when a key was in there), however many blocks there were;
-  * connect to OpenSSH on loopback and bridge raw bytes, except that
+  * connect to Dropbear on loopback and bridge raw bytes, except that
     the client-to-SSH direction keeps discarding whole lines until the
-    client's "SSH-" banner, so a late split block can never reach sshd
+    client's "SSH-" banner, so a late split block can never reach Dropbear
     (which answers "Invalid SSH identification string" and hangs up).
     Bytes from the banner onward are forwarded untouched, including a
     banner that arrived in the same packet as the payload.
@@ -37,11 +37,11 @@ A client that sends the SSH banner straight away, or nothing at all
 (waiting for the server banner, stunnel-style), is bridged raw with no
 101 in front of it. There is no destination choice anywhere in here:
 the upstream is fixed at startup, so this can never be an open proxy,
-and authentication is sshd's job, with the same account as port 22.
+and authentication is Dropbear's job, with the same account as port 22.
 
 Environment (defaults are what install.sh uses):
   PAYLOAD_LISTEN_HOST / PAYLOAD_LISTEN_PORT   127.0.0.1:10016
-  PAYLOAD_UPSTREAM_HOST / PAYLOAD_UPSTREAM_PORT  127.0.0.1:22
+  PAYLOAD_UPSTREAM_HOST / PAYLOAD_UPSTREAM_PORT  127.0.0.1:143 (Dropbear)
 """
 import base64
 import hashlib
@@ -55,7 +55,7 @@ import time
 LISTEN = (os.environ.get("PAYLOAD_LISTEN_HOST", "127.0.0.1"),
           int(os.environ.get("PAYLOAD_LISTEN_PORT", "10016")))
 UPSTREAM = (os.environ.get("PAYLOAD_UPSTREAM_HOST", "127.0.0.1"),
-            int(os.environ.get("PAYLOAD_UPSTREAM_PORT", "22")))
+            int(os.environ.get("PAYLOAD_UPSTREAM_PORT", "143")))
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 
@@ -163,7 +163,7 @@ def collect_opening(sock, data):
     ``data`` may be empty (the client is waiting for the server banner);
     that case gets FIRST_BYTE_SECONDS, not the full collect window,
     because HAProxy has already held the connection for its
-    inspect-delay by then and sshd's banner should go out.
+    inspect-delay by then and Dropbear's banner should go out.
     """
     deadline = time.monotonic() + COLLECT_SECONDS
     while True:
@@ -233,7 +233,7 @@ def pump_client_to_upstream(client, upstream, pending=b""):
     payload, if it was already there. Otherwise everything up to the
     banner -- late split blocks, stray blank lines, a second CONNECT --
     is dropped, bounded in bytes and in time so a client that never
-    speaks SSH cannot hold a thread and an sshd for ever. Once the
+    speaks SSH cannot hold a thread and a Dropbear child for ever. Once the
     banner has gone through this is a plain byte pump.
     """
     try:

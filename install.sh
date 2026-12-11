@@ -22,7 +22,7 @@
 # direct on 8388 TCP/UDP, stats API for quota/IP limits), Hysteria2
 # (QUIC) direct on UDP 443, port hopping over UDP 20000-30000, and on
 # UDP 53 through a multiplexer that also carries DNSTT DNS-tunnel TXT
-# queries for a delegated zone to SSH (all at once; DNSTT itself is set
+# queries for a delegated zone to Dropbear (all at once; DNSTT itself is set
 # up later from the menu, once its DNS records exist), OpenSSH,
 # Dropbear, SSH over SSL and over WebSocket, OpenVPN TCP/UDP and over
 # WebSocket, authenticated SOCKS5, UDP gateway on 7100/7200/7300,
@@ -43,11 +43,11 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/clintonpaul19/
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py or udp53_mux.py changes.
-MANAGE_SHA256="8202684991f9ad7b41c6e95394df06c305d15cb1a31849a9f5eebc34171f1767"
-WS_SHA256="aa4dcd3067edb8066edb276ae27456b8ed39784336b6779f4d87c43e85517304"
+MANAGE_SHA256="e72e0f9363d6434109bfbab1d7dad62a45ada9450654b04e7cf58658186e2007"
+WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
 TELEGRAM_SHA256="44e4eaeaf9373a2cef3ea0983e48c1a142700f75631f76e70158f5c2a4aac7e2"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
-PAYLOAD_SHA256="75c9b66225d48483fcaebbfb3fe6de453a12f743429888ebd3814dbac6c533d7"
+PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -370,7 +370,12 @@ set_default() {  # file key value, whether or not the line exists yet
 }
 set_default /etc/default/dropbear NO_START 0
 set_default /etc/default/dropbear DROPBEAR_PORT 109
-set_default /etc/default/dropbear DROPBEAR_EXTRA_ARGS "\"-p 143 -b $STATE_DIR/banner.txt\""
+# Tunnel daemon, not admin SSH: no root login at all (-w), few auth
+# tries, keepalives so dead phone tunnels are reaped. Password auth
+# and TCP forwarding stay on (no -s/-j/-k); accounts are /bin/false
+# in vps-tunnel. OpenSSH on 22/2222/2223 is untouched for admin.
+set_default /etc/default/dropbear DROPBEAR_EXTRA_ARGS "\"-p 143 -w -T 5 -K 60 -b $STATE_DIR/banner.txt\""
+set_default /etc/default/dropbear DROPBEAR_RECEIVE_WINDOW 262144
 for keytype in rsa ecdsa ed25519; do
     key="/etc/dropbear/dropbear_${keytype}_host_key"
     [[ -s "$key" ]] || dropbearkey -t "$keytype" -f "$key"
@@ -774,6 +779,7 @@ write_ws_unit() {
 [Unit]
 Description=$what over WebSocket proxy (vps-autoscript)
 After=network.target $after
+Wants=$after
 
 [Service]
 Environment=WS_LISTEN_HOST=127.0.0.1
@@ -794,23 +800,24 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
 }
-write_ws_unit ssh-ws SSH 10015 22 ssh.service
+write_ws_unit ssh-ws SSH 10015 143 dropbear.service
 write_ws_unit ovpn-ws OpenVPN 10012 1194 openvpn-server@server-tcp.service
 
 # --- SSH payload proxy: every non-reserved payload HAProxy sees ------------
-# Loopback only, fixed upstream (OpenSSH), DynamicUser like the
+# Loopback only, fixed upstream (Dropbear 143), DynamicUser like the
 # WebSocket proxies. It absorbs however many header blocks the app
 # sent, answers one 101 and bridges raw SSH; see ssh_payload_proxy.py.
 cat > /etc/systemd/system/vps-autoscript-ssh-payload.service <<EOF
 [Unit]
 Description=Any-payload SSH injector proxy (vps-autoscript)
-After=network.target ssh.service
+After=network.target dropbear.service
+Wants=dropbear.service
 
 [Service]
 Environment=PAYLOAD_LISTEN_HOST=127.0.0.1
 Environment=PAYLOAD_LISTEN_PORT=10016
 Environment=PAYLOAD_UPSTREAM_HOST=127.0.0.1
-Environment=PAYLOAD_UPSTREAM_PORT=22
+Environment=PAYLOAD_UPSTREAM_PORT=143
 ExecStart=/usr/bin/python3 $LIB_DIR/ssh_payload_proxy.py
 Restart=on-failure
 RestartSec=3
@@ -1291,7 +1298,7 @@ chmod 755 "$LIB_DIR/slowdns-setup.sh"
 # (nat.sh above), and UDP 53 through udp53_mux.py. The multiplexer owns
 # 53 because DNSTT wants it too: strictly validated TXT queries for the
 # delegated DNSTT zone go to dnstt-server on 127.0.0.1:10053 (upstream
-# SSH on 127.0.0.1:22), every other DNS query is dropped, so this is
+# Dropbear on 127.0.0.1:143), every other DNS query is dropped, so this is
 # never an open resolver, and non-DNS traffic -- QUIC -- goes to
 # Hysteria2 on 127.0.0.1:443. That is why iodine cannot have the port
 # any more.
@@ -1482,15 +1489,15 @@ EOF
 # removes), so an enabled-but-unconfigured unit can never crash-loop.
 cat > /etc/systemd/system/vps-autoscript-dnstt.service <<EOF
 [Unit]
-Description=DNSTT DNS tunnel to SSH (vps-autoscript)
-After=network-online.target ssh.service
-Wants=network-online.target
+Description=DNSTT DNS tunnel to Dropbear (vps-autoscript)
+After=network-online.target dropbear.service
+Wants=network-online.target dropbear.service
 ConditionPathExists=$STATE_DIR/dnstt.env
 
 [Service]
 Type=simple
 EnvironmentFile=$STATE_DIR/dnstt.env
-ExecStart=$LIB_DIR/dnstt-server -udp 127.0.0.1:10053 -privkey-file $STATE_DIR/dnstt/server.key \$DNSTT_DOMAIN 127.0.0.1:22
+ExecStart=$LIB_DIR/dnstt-server -udp 127.0.0.1:10053 -privkey-file $STATE_DIR/dnstt/server.key \$DNSTT_DOMAIN 127.0.0.1:143
 Restart=on-failure
 RestartSec=5
 PrivateTmp=yes
@@ -1837,7 +1844,7 @@ Xray gRPC TLS: 2053                    vmess-grpc vless-grpc trojan-grpc
 Shadowsocks:   8388 TCP/UDP direct, and /ss above
 SSH payload:   ANY payload on every HAProxy port -- any method, path,
                Host/SNI, headers or number of pipelined blocks gets one
-               101 and SSH. Only /vmess /vless /trojan /ss /ssh-ws
+               101 and Dropbear SSH. Only /vmess /vless /trojan /ss /ssh-ws
                /ovpn-ws, ACME and the download path are reserved.
 SSH-WS:        /ssh-ws on every HAProxy port (real WebSocket framing)
 OpenVPN-WS:    /ovpn-ws on every HAProxy port
