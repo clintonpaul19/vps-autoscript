@@ -43,7 +43,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/clintonpaul19/
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py or udp53_mux.py changes.
-MANAGE_SHA256="876ad7aa960b3fec7e9bcd62f218fd1af487caa547772478a724de1a9153b0bc"
+MANAGE_SHA256="2ebf4068b2126147ef36aeb40c48bc94ac2fe1883c9d0c622e8a551cac917408"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
 TELEGRAM_SHA256="44e4eaeaf9373a2cef3ea0983e48c1a142700f75631f76e70158f5c2a4aac7e2"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"

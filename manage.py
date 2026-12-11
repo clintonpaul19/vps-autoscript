@@ -1571,6 +1571,7 @@ def show_hysteria(state, acct, created=False):
     pairs = [
         ("Username", acct["name"]),
         ("Password", acct["secret"]),
+        ("Auth (apps)", f"{acct['name']}:{acct['secret']}"),
         ("Domain", domain),
         ("IPv4", server_ipv4() or "—"),
         (None, None),
@@ -1589,7 +1590,9 @@ def show_hysteria(state, acct, created=False):
     _print_box("HYSTERIA2 ACCOUNT" + (" CREATED" if created else ""),
                _detail_rows(pairs, width), width, style="double")
     _print_links(links_for(state, acct))
-    print(_dim("\n  Any SNI is accepted, so the SNI above can be changed "
+    print(_dim("\n  Apps with one Authentication Password field need"))
+    print(_dim("  username:password in that field, not the password alone."))
+    print(_dim("  Any SNI is accepted, so the SNI above can be changed "
                "to any value;"))
     print(_dim("  keep Allow Insecure ON. Insecure means no certificate "
                "verification,"))
