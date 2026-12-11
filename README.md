@@ -11,11 +11,28 @@ before TLS, ECDSA P-384 certificates, every download and config verified,
 and a final service/port verification that must pass before "complete"
 prints. It will not print success over a dead stack.
 
-> **Testing note:** component, config and local integration tests pass
-> (shellcheck, HAProxy/nginx/Dante/stunnel/systemd config validation, live
-> WebSocket + PROXY-protocol tests, 67 manager tests). A real fresh-VPS
-> test install is in progress; this note will be updated with what is
-> proven end-to-end and what is not.
+> **Testing note (11 Dec 2026):** tested for real on a fresh Ubuntu
+> 22.04.5 VPS (1 GB RAM), installed from this GitHub repo. Three bugs the
+> fresh box exposed were fixed in this repo: `xray version | head` dying
+> under `pipefail` (SIGPIPE), root-run `xray -test` creating the access
+> log root-owned so the xray service user could not open it, and
+> ports/udp-status misreporting udpgw (TCP) and SlowDNS (off, not
+> systemd-resolved). Proven end-to-end: full install verification (all
+> services, timers and advertised ports, 0 failed units), Let's Encrypt
+> P-384 TLS externally valid, real client traffic (HTTP 200) through
+> VLESS/VMess/Trojan/Shadowsocks WS-TLS, Shadowsocks direct 8388 and
+> VLESS gRPC 2053, SSH-WS 101 + SSH banner, SSH and Dropbear password
+> tunnels, udpgw DNS through the SSH tunnel, stunnel, authenticated
+> Dante SOCKS5 (wrong password rejected), OpenVPN UDP client auth and
+> tunnel setup (same-box, route-nopull), quota accounting plus
+> over-quota disable/unlock, trial/renew/delete, autobackup, speedtest,
+> UFW + NAT + BBR, idempotent rerun, and reboot survival. Honest limits:
+> the final code was not re-run as one uninterrupted install on a
+> second fresh box (fixes were applied across reruns, so cert/state were
+> reused after the first runs); unproven live: SlowDNS NS delegation,
+> Telegram bot, Cloudflare DNS, rclone remote, OpenVPN internet traffic
+> from a separate client / OpenVPN-WS client, IP-limit kick, tc speed
+> limit, cert renewal, and phone-app clients.
 
 ## Install
 
