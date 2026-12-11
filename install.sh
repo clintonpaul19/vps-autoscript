@@ -1531,12 +1531,12 @@ ExecStart=$LIB_DIR/manage.py enforce
 EOF
 cat > /etc/systemd/system/vps-autoscript-enforce.timer <<'EOF'
 [Unit]
-Description=Check vps-autoscript quotas and IP limits every minute
+Description=Check vps-autoscript quotas and IP limits every 15 seconds
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=1min
-AccuracySec=10s
+OnUnitActiveSec=15s
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target
