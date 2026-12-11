@@ -30,18 +30,18 @@ Type `menu` after installing. It looks like this (in colour):
 │ ● HAProxy         ● nginx           ● Xray            ● SSH                │
 │ ● Dropbear        ● WebSocket       ● Payload         ● OpenVPN            │
 │ ● UDP gw          ● SSH-SSL         ● SOCKS5          ● Fail2ban           │
-│ ● vnStat          ● Hysteria        ● UDP53                                │
+│ ● vnStat          ● Hysteria        ● UDP53            ● DNSTT             │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭─ ACCOUNTS ─────────────────────────────────────────────────────────────────╮
 │ SSH 0  VMess 1  VLESS 1  Trojan 1  Shadowsocks 1  Hysteria2 0  Online 0    │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭─ MAIN MENU ────────────────────────────────────────────────────────────────╮
-│  1  SSH  22 · WS · SSL              │  7  OpenVPN & UDP  1194 · DNSTT      │
-│  2  VMess  WS · gRPC                │  8  All Accounts  online · quota     │
-│  3  VLESS  WS · gRPC                │  9  System & Tools  ports · cert     │
-│  4  Trojan  WS · gRPC               │ 10  Backup & Restore  rclone         │
-│  5  Shadowsocks  WS · 8388          │ 11  Telegram Bot  panel              │
-│  6  Hysteria2  UDP 53/443 · hopping                                        │
+│  1  SSH  22 · WS · SSL              │  7  DNSTT  DNS tunnel · UDP 53       │
+│  2  VMess  WS · gRPC                │  8  OpenVPN & UDP  1194 · udpgw      │
+│  3  VLESS  WS · gRPC                │  9  All Accounts  online · quota     │
+│  4  Trojan  WS · gRPC               │ 10  System & Tools  ports · cert     │
+│  5  Shadowsocks  WS · 8388          │ 11  Backup & Restore  rclone         │
+│  6  Hysteria2  UDP 53/443 · hopping │ 12  Telegram Bot  panel              │
 ├────────────────────────────────────────────────────────────────────────────┤
 │  0  Exit                                                                   │
 ╰────────────────────────────────────────────────────────────────────────────╯
@@ -120,8 +120,9 @@ NS   t.vpn.example.com    ->  tns.vpn.example.com
 ```
 
 No AAAA record, and nothing else under `t.vpn.example.com`.
-Then run `menu dnstt setup`. It prints your DNSTT domain and public key.
-`menu dnstt status` shows them again any time.
+Then open `menu` → **DNSTT** → Setup / reconfigure. That menu also
+creates DNSTT accounts (ordinary SSH accounts, with a DNSTT card),
+shows status and the DNS records, and can restart or disable it.
 
 Hysteria2 on UDP 53 works without these records.
 

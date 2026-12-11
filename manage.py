@@ -581,7 +581,17 @@ _STATUS_GROUPS = [
 ]
 
 
-def _service_states():
+def _status_groups(state=None):
+    """Status groups, plus DNSTT only when it is switched on: an
+    optional tunnel that was never set up is not a red failure."""
+    groups = list(_STATUS_GROUPS)
+    if state and state.get("dnstt", {}).get("enabled"):
+        groups.append(("DNSTT", (DNSTT_UNIT, UDP53_UNIT), (),
+                       (("udp", 53), ("udp", 10053)), ()))
+    return groups
+
+
+def _service_states(state=None):
     """{label: 'green'/'amber'/'red'/None}.
 
     Green is functional, not merely a systemd word: every required unit
@@ -591,12 +601,15 @@ def _service_states():
     red means none of it is up. One systemctl call plus one /proc socket
     scan keeps this fast on a 1 vCPU box.
     """
+    groups = _status_groups(state)
     if TEST_MODE or not shutil.which("systemctl"):
-        return {label: None for label, *_rest in _STATUS_GROUPS}
-    if time.time() - _UI_CACHE.get("services_at", 0) < 5:
+        return {label: None for label, *_rest in groups}
+    if (time.time() - _UI_CACHE.get("services_at", 0) < 5
+            and set(_UI_CACHE.get("services", {}))
+            == {label for label, *_rest in groups}):
         return _UI_CACHE["services"]
     units = []
-    for _label, required, any_of, _ports, _files in _STATUS_GROUPS:
+    for _label, required, any_of, _ports, _files in groups:
         units += [u for u in required + any_of if u not in units]
     try:
         result = subprocess.run(["systemctl", "is-active", *units],
@@ -609,7 +622,7 @@ def _service_states():
         active = {unit: False for unit in units}
     listening = listening_ports()
     states = {}
-    for label, required, any_of, ports, files in _STATUS_GROUPS:
+    for label, required, any_of, ports, files in groups:
         units_ok = (all(active.get(u) for u in required)
                     and (not any_of or any(active.get(u) for u in any_of)))
         ports_ok = all(port in listening[proto] for proto, port in ports)
@@ -736,9 +749,9 @@ def _dashboard(state, width=None):
     lines = _banner(width)
     lines += _box("SERVER", rows, width)
 
-    states = _service_states()
+    states = _service_states(state)
     cells = []
-    for label, *_rest in _STATUS_GROUPS:
+    for label, *_rest in _status_groups(state):
         state_up = states.get(label)
         dot = (_dim("○") if state_up is None
                else _good("●") if state_up == "green"
@@ -1591,6 +1604,50 @@ def show_hysteria(state, acct, created=False):
                "briefly."))
 
 
+def show_dnstt(state, acct, password=None, created=False):
+    """Screenshot-ready DNSTT card for an ordinary SSH account.
+
+    There is no separate DNSTT account list: dnstt-server lands on
+    Dropbear, so the same SSH username, password, expiry and session
+    limit apply here, on payload/WS and on OpenVPN.
+    """
+    width = _term_width()
+    info = state.get("dnstt", {})
+    domain = info.get("domain") or "not set up yet"
+    pubkey = _dnstt_pubkey() or "not set up yet"
+    pairs = [
+        ("Username", acct["name"]),
+        ("Password", password or "not stored — shown once at creation"),
+        ("Nameserver", domain),
+        ("Public key", pubkey),
+        (None, None),
+        ("Transport", "DNSTT · DNS TXT · UDP 53"),
+        ("DNS resolver", "carrier DNS, or a public resolver"),
+        ("Upstream", "Dropbear 127.0.0.1:143"),
+        ("Account", "SSH — same login works on SSH/OpenVPN"),
+        (None, None),
+        ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
+         else "unlimited"),
+        ("Expires", _expiry_text(acct)),
+        ("Status", _status_text(acct)),
+    ]
+    _print_box("DNSTT ACCOUNT" + (" CREATED" if created else ""),
+               _detail_rows(pairs, width), width, style="double")
+    if info.get("domain"):
+        print(f"\n  {_accent('▸')} {_head('Nameserver (copy)')}")
+        print(domain)
+        print(f"\n  {_accent('▸')} {_head('Public key (copy)')}")
+        print(pubkey)
+        print(_dim("\n  Put the nameserver above in the app, not the "
+                   "tns. record name."))
+    else:
+        print(_warn("\n  DNSTT is not set up yet — use Setup / "
+                    "reconfigure in the DNSTT menu. The SSH account "
+                    "itself already works."))
+    if info.get("domain") and not info.get("enabled"):
+        print(_warn("  DNSTT is currently disabled on this server."))
+
+
 def show_account(state, kind, name):
     kind = normalize_kind(kind)
     acct = find_account(state, kind, name)
@@ -1723,7 +1780,8 @@ def add_hysteria(state, name, days, quota_gb=0, ip_limit=0, password=None):
     return acct
 
 
-def add_ssh(state, name, days, password=None, ip_limit=0):
+def add_ssh(state, name, days, password=None, ip_limit=0,
+            presentation="ssh"):
     check_name(name)
     if name == "root":
         die("refusing to manage the root account")
@@ -1746,12 +1804,16 @@ def add_ssh(state, name, days, password=None, ip_limit=0):
             **new_account_fields(0, ip_limit)}
     state["ssh"].append(acct)
     save_state(state)
-    show_ssh(state, acct, password, created=True)
+    if presentation == "dnstt":
+        show_dnstt(state, acct, password, created=True)
+    else:
+        show_ssh(state, acct, password, created=True)
     notify(state, f"new ssh account {name}, expires {expiry}")
     return acct
 
 
-def trial(state, kind, days=1, quota_gb=0, ip_limit=0):
+def trial(state, kind, days=1, quota_gb=0, ip_limit=0,
+          presentation="ssh"):
     kind = normalize_kind(kind)
     for _ in range(50):
         name = "trial-" + secrets.token_hex(3)
@@ -1762,7 +1824,8 @@ def trial(state, kind, days=1, quota_gb=0, ip_limit=0):
     if kind == "ssh":
         if quota_gb:
             die("SSH accounts have no byte quota; use --ip-limit instead")
-        return add_ssh(state, name, days, ip_limit=ip_limit)
+        return add_ssh(state, name, days, ip_limit=ip_limit,
+                       presentation=presentation)
     if kind == "hysteria":
         # Trial: automatic name and password, labelled as such by the
         # menu and printed on the card.
@@ -4278,8 +4341,24 @@ def dnstt(state, action, ns=None, tns=None):
               "on UDP 53 keeps working. Keys kept, so setup again reuses "
               "the same public key")
         return
+    if action == "restart":
+        if not info.get("enabled"):
+            die("DNSTT is not enabled; set it up first")
+        if not TEST_MODE:
+            for unit in (DNSTT_UNIT, UDP53_UNIT):
+                if not unit_exists(unit):
+                    die(f"unit {unit} is not installed; rerun the installer")
+            system_run(["systemctl", "restart", DNSTT_UNIT])
+            _restart_present(UDP53_UNIT)
+            time.sleep(1)
+            for unit in (DNSTT_UNIT, UDP53_UNIT):
+                if not _unit_active(unit):
+                    die(f"{unit} is not active after restart; "
+                        f"see: journalctl -u {unit}")
+        print("DNSTT and the UDP 53 multiplexer restarted")
+        return
     if action != "setup":
-        die("dnstt takes setup, status or disable")
+        die("dnstt takes setup, status, restart or disable")
     domain = state["domain"].lower()
     ns = (ns or f"t.{domain}").strip().lower().rstrip(".")
     tns = (tns or f"tns.{domain}").strip().lower().rstrip(".")
@@ -4499,12 +4578,13 @@ def _ask_password(system_account=False, optional=False):
             print(_warn(f"  {exc} — try again"))
 
 
-def _create_ssh_account(state):
+def _create_ssh_account(state, presentation="ssh"):
     name = _ask_username(state, "ssh")
     password = _ask_password(system_account=True)
     days = _ask_int("days", 30)
     add_ssh(state, name, days, password=password,
-            ip_limit=_ask_int("session limit (0 = unlimited)", 0))
+            ip_limit=_ask_int("session limit (0 = unlimited)", 0),
+            presentation=presentation)
 
 
 def _pause():
@@ -4674,17 +4754,97 @@ def _openvpn_menu(state):
         ("SlowDNS status", "", lambda: slowdns(state, "status")),
         ("SlowDNS setup", "iodine, no mux",
          lambda: slowdns(state, "setup")),
-        ("DNSTT setup", "DNS tunnel to SSH", lambda: dnstt(
-            state, "setup",
-            ns=_ask("delegated domain", f"t.{state['domain']}"),
-            tns=_ask("nameserver name", f"tns.{state['domain']}"))),
-        ("DNSTT status", "records + key", lambda: dnstt(state, "status")),
-        ("DNSTT disable", "keeps Hysteria 53",
-         lambda: dnstt(state, "disable")),
         ("Restart services", "", restart_services),
     ]
     _submenu(state, "OPENVPN & UDP MENU", entries,
-             note="TCP/UDP 1194 · udpgw · DNSTT")
+             note="TCP/UDP 1194 · udpgw · SOCKS5")
+
+
+def _dnstt_menu(state):
+    """DNSTT's own menu. Accounts stay SSH accounts in state; this is
+    the DNS-tunnel view of them, never a second account list."""
+
+    def records():
+        info = state.get("dnstt", {})
+        if not info.get("domain"):
+            print("  DNSTT is not set up yet. The records will be:")
+            _print_dnstt_records(f"t.{state['domain']}",
+                                 f"tns.{state['domain']}",
+                                 _mux_ipv4(), _dnstt_pubkey())
+            return
+        ip = _mux_ipv4()
+        _print_dnstt_records(info["domain"], info.get("tns", ""),
+                             None if ip == "0.0.0.0" else ip,
+                             _dnstt_pubkey())
+
+    def check_login():
+        sessions = ssh_sessions()
+        found = False
+        for acct in state["ssh"]:
+            mine = sessions.get(acct["name"], ())
+            if mine:
+                found = True
+                kinds = ", ".join(sorted({c for _p, _s, c in mine}))
+                print(f"{'ssh':<12} {acct['name']}  {len(mine)} "
+                      f"session(s) ({kinds})")
+        if not found:
+            print("nobody online")
+        print(_dim("DNSTT lands on Dropbear, so these are the SSH "
+                   "sessions it shares; the route a session arrived "
+                   "by is not separated."))
+
+    def limits():
+        name = _ask("username")
+        limit = _ask_float_or_none("session limit")
+        set_limits(state, "ssh", name,
+                   ip_limit=None if limit is None else int(limit))
+
+    def setup():
+        info = state.get("dnstt", {})
+        dnstt(state, "setup",
+              ns=_ask("delegated domain",
+                      info.get("domain") or f"t.{state['domain']}"),
+              tns=_ask("nameserver name",
+                       info.get("tns") or f"tns.{state['domain']}"))
+
+    entries = [
+        ("Create account", "DNSTT card",
+         lambda: _create_ssh_account(state, presentation="dnstt")),
+        ("Trial account", "auto name + password", lambda: trial(
+            state, "ssh", _ask_int("days", 1),
+            ip_limit=_ask_int("session limit (0 = unlimited)", 0),
+            presentation="dnstt")),
+        ("Renew account", "", lambda: renew(
+            state, "ssh", _ask("username"), _ask_int("extra days", 30))),
+        ("Delete account", "", lambda: delete(state, "ssh",
+                                              _ask("username"))),
+        ("Check login", "SSH sessions", check_login),
+        ("Member list", "SSH accounts",
+         lambda: member_list(state, "ssh")),
+        ("Show account", "DNSTT card", lambda: show_dnstt(
+            state, find_account(state, "ssh", _ask("username")))),
+        ("Set session limit", "", limits),
+        ("Check limits", "", lambda: check_limit_report(state, "ssh")),
+        ("Lock account", "", lambda: lock(state, "ssh",
+                                          _ask("username"))),
+        ("Unlock account", "", lambda: unlock(
+            state, "ssh", _ask("username"))),
+        ("Kick user", "drop sessions", lambda: kick(
+            state, "ssh", _ask("username (blank = all)") or None)),
+        ("Expired accounts", "", lambda: expired_report(state)),
+        ("Status", "domain · key · upstream",
+         lambda: dnstt(state, "status")),
+        ("DNS records", "A + NS to create", records),
+        ("Setup / reconfigure", "keeps key", setup),
+        ("Restart DNSTT", "mux too", lambda: dnstt(state, "restart")),
+        ("Disable DNSTT", "keeps Hysteria 53",
+         lambda: dnstt(state, "disable")),
+    ]
+    info = state.get("dnstt", {})
+    note = ("UDP 53 · " + info["domain"] if info.get("enabled")
+            and info.get("domain") else "UDP 53 · not enabled")
+    _submenu(state, "DNSTT MENU", entries,
+             note=f"{len(state['ssh'])} SSH account(s) · {note}")
 
 
 def _accounts_menu(state):
@@ -4794,7 +4954,8 @@ def interactive(state):
          lambda: _protocol_menu(state, "shadowsocks")),
         ("Hysteria2", "UDP 53/443 · hopping",
          lambda: _protocol_menu(state, "hysteria")),
-        ("OpenVPN & UDP", "1194 · DNSTT", lambda: _openvpn_menu(state)),
+        ("DNSTT", "DNS tunnel · UDP 53", lambda: _dnstt_menu(state)),
+        ("OpenVPN & UDP", "1194 · udpgw", lambda: _openvpn_menu(state)),
         ("All Accounts", "online · quota", lambda: _accounts_menu(state)),
         ("System & Tools", "ports · cert", lambda: _system_menu(state)),
         ("Backup & Restore", "rclone", lambda: _backup_menu(state)),
@@ -4885,7 +5046,7 @@ def build_parser():
                    help="password of your choice; omitted generates one "
                         "and prints it on the card, as add-ssh does")
     p = sub.add_parser("dnstt")
-    p.add_argument("action", choices=("setup", "status", "show", "disable"))
+    p.add_argument("action", choices=("setup", "status", "show", "restart", "disable"))
     p.add_argument("--ns", help="delegated domain (default t.<domain>)")
     p.add_argument("--tns", help="nameserver name (default tns.<domain>)")
     p = sub.add_parser("trial"); p.add_argument("kind")
