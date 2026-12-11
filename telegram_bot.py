@@ -364,9 +364,11 @@ class Panel:
             optional.append(f"{'🟢' if active else '⚪'} {label} — "
                             + ("on" if active else "off, optional"))
         lines += ["", "<b>Optional</b>"] + optional
-        return fit(lines), kb([btn("🔄 Refresh", "status"),
-                               btn("🔌 Ports", "ports")],
-                              [btn("⬅️ Main menu", "menu")])
+        rows = [[btn("🔄 Refresh", "status"), btn("🔌 Ports", "ports")]]
+        if not state.get("dnstt", {}).get("enabled"):
+            rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")])
+        rows.append([btn("⬅️ Main menu", "menu")])
+        return fit(lines), kb(*rows)
 
     def system_screen(self):
         mg, state = self.mg, self.state()
@@ -519,7 +521,13 @@ class Panel:
             lines.append("🟢 <code>" + esc(info["domain"]) + "</code>"
                          if info.get("enabled") and info.get("domain")
                          else "⚪ Not enabled yet")
-        rows = [
+        rows = []
+        if proto == "dnstt":
+            rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")]
+                        if not state.get("dnstt", {}).get("enabled")
+                        else [btn("🛰 Reconfigure", "dnstt|setup"),
+                              btn("🔄 Restart", "dnstt|restart")])
+        rows += [
             [btn("➕ Create", f"create|{proto}"),
              btn("🎁 Trial", f"trial|{proto}")],
             [btn("🗂 Accounts", f"list|{proto}|0|show"),
@@ -530,6 +538,8 @@ class Panel:
         ]
         if proto == "dnstt":
             rows.append([btn("📡 Status & records", "dnstt")])
+            if state.get("dnstt", {}).get("enabled"):
+                rows.append([btn("⏻ Disable DNSTT", "dnstt|disable")])
         if proto == "openvpn":
             rows.append([btn("⬇️ Client files", "ovpnfiles")])
         rows.append([btn("⬅️ Main menu", "menu")])
@@ -686,7 +696,10 @@ class Panel:
         for label, link in links:
             lines += ["", f"<b>{esc(label)}</b>", f"<code>{esc(link)}</code>"]
         name = acct["name"]
-        rows = [[btn("♻️ Renew", f"ren|{proto}|{name}"),
+        rows = []
+        if proto == "dnstt" and not state.get("dnstt", {}).get("enabled"):
+            rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")])
+        rows += [[btn("♻️ Renew", f"ren|{proto}|{name}"),
                  btn("🗑 Delete", f"del|{proto}|{name}")],
                 [btn("🗂 Accounts", f"list|{proto}|0|show"),
                  btn("⬅️ Back", f"p|{proto}")]]
@@ -697,26 +710,105 @@ class Panel:
         acct = self.mg.find_account(state, PROTOCOLS[proto][1], name)
         return self.card(proto, acct, state)
 
-    def dnstt_screen(self):
+    def _dnstt_proposed(self, state):
+        info = state.get("dnstt", {})
+        return (info.get("domain") or f"t.{state['domain']}",
+                info.get("tns") or f"tns.{state['domain']}")
+
+    def dnstt_screen(self, notice=None):
         mg, state = self.mg, self.state()
         info = state.get("dnstt", {})
-        domain = info.get("domain") or f"t.{state['domain']}"
-        tns = info.get("tns") or f"tns.{state['domain']}"
+        enabled = bool(info.get("enabled"))
+        domain, tns = self._dnstt_proposed(state)
         ip = mg._mux_ipv4() or mg.server_ipv4() or "this server IPv4"
-        lines = [
-            "📡 <b>DNSTT</b>", "",
-            ("🟢 Enabled" if info.get("enabled") else "⚪ Not enabled"),
-            f"🌐 Nameserver <code>{esc(domain)}</code>",
-            f"🔐 Public key <code>{esc(mg._dnstt_pubkey() or 'not set up')}</code>",
+        lines = ["📡 <b>DNSTT</b>"]
+        if notice:
+            lines += ["", notice]
+        lines += [
+            "",
+            ("🟢 Enabled" if enabled else "⚪ Not enabled yet"),
+            f"📡 Nameserver (for the app) <code>{esc(domain)}</code>",
+            f"🔐 Public key <code>{esc(mg._dnstt_pubkey() or 'not set up yet')}</code>",
             "💧 Upstream <code>Dropbear 127.0.0.1:143</code>",
             "",
-            "<b>DNS records</b>",
+            "<b>DNS records to add</b>",
             f"A <code>{esc(tns)}</code> → <code>{esc(ip)}</code>",
             f"NS <code>{esc(domain)}</code> → <code>{esc(tns)}</code>",
-            "<i>No AAAA for either, nothing else under the zone. "
-            "Setup/reconfigure stays in the terminal menu.</i>",
+            "<i>Grey-cloud / DNS-only if your provider has a proxy "
+            "toggle. No AAAA for either name, and nothing else under "
+            f"{esc(domain)}. In the app use the nameserver above, not "
+            "the tns. record.</i>",
         ]
-        return fit(lines), kb([btn("⬅️ DNSTT", "p|dnstt")])
+        if enabled:
+            lines.append("<i>It answers nothing until those records "
+                         "exist and have propagated.</i>")
+            rows = [[btn("🛰 Reconfigure", "dnstt|setup"),
+                     btn("🔄 Restart", "dnstt|restart")],
+                    [btn("⏻ Disable DNSTT", "dnstt|disable")],
+                    [btn("⬅️ DNSTT", "p|dnstt")]]
+        else:
+            rows = [[btn("🛰 Setup DNSTT", "dnstt|setup")],
+                    [btn("⬅️ DNSTT", "p|dnstt")]]
+        return fit(lines), kb(*rows)
+
+    def dnstt_setup_screen(self, error=None):
+        state = self.state()
+        enabled = bool(state.get("dnstt", {}).get("enabled"))
+        domain, tns = self._dnstt_proposed(state)
+        lines = ["🛰 <b>" + ("Reconfigure DNSTT" if enabled
+                              else "Setup DNSTT") + "</b>", ""]
+        if error:
+            lines += [f"🟡 {esc(error)}", ""]
+        lines += [
+            "Proposed names:",
+            f"📡 Delegated domain <code>{esc(domain)}</code>",
+            f"🌐 Nameserver name <code>{esc(tns)}</code>",
+            "",
+            "<i>Setup generates the key (an existing key is kept), "
+            "starts DNSTT behind the UDP 53 multiplexer and shows the "
+            "public key plus the exact A/NS records to add.</i>",
+        ]
+        return fit(lines), kb(
+            [btn("✅ Use defaults", "dnstt|defaults")],
+            [btn("⌨️ Type custom domains", "dnstt|custom")],
+            [btn("✖️ Cancel", "p|dnstt")])
+
+    def dnstt_setup_prompt(self):
+        return ("🛰 <b>DNSTT is not enabled yet</b>\n\n"
+                "Set it up first — that generates the key and shows "
+                "the nameserver and DNS records. Accounts are ordinary "
+                "SSH accounts, so nothing is lost by doing this now.",
+                kb([btn("🛰 Setup DNSTT", "dnstt|setup")],
+                   [btn("⬅️ DNSTT", "p|dnstt")]))
+
+    def do_dnstt_setup(self, ns=None, tns=None):
+        state = self.state()
+        if ns is None:
+            ns, tns = self._dnstt_proposed(state)
+        # manage.py's own setup: same validation, key handling, units
+        # and active check as the terminal menu. Errors come back as
+        # plain ManageError text for the error screen.
+        self._quiet(self.mg.dnstt, state, "setup", ns=ns, tns=tns)
+        return self.dnstt_screen(
+            "✅ <b>DNSTT is up.</b> Add the two records below, then use "
+            "the nameserver and public key in your app.")
+
+    def do_dnstt_restart(self):
+        self._quiet(self.mg.dnstt, self.state(), "restart")
+        return self.dnstt_screen("✅ DNSTT and the UDP 53 multiplexer "
+                                 "restarted.")
+
+    def dnstt_disable_confirm(self):
+        return ("⏻ <b>Disable DNSTT?</b>\n\n"
+                "The DNS tunnel stops and the multiplexer zone is "
+                "cleared. Hysteria2 on UDP 53 keeps working, and the "
+                "key is kept, so setup again reuses the same public key.",
+                kb([btn("⏻ Yes, disable", "dnstt|disableyes")],
+                   [btn("⬅️ Cancel", "p|dnstt")]))
+
+    def do_dnstt_disable(self):
+        self._quiet(self.mg.dnstt, self.state(), "disable")
+        return self.dnstt_screen("✅ DNSTT disabled. Key kept.")
 
     def ovpn_files_screen(self):
         state = self.state()
@@ -769,6 +861,8 @@ class Panel:
 
     def trial_account(self, proto, days=1):
         state = self.state()
+        if proto == "dnstt" and not state.get("dnstt", {}).get("enabled"):
+            return self.dnstt_setup_prompt()
         existing = {a["name"] for a in self.accounts(state, proto)}
         for _ in range(50):
             name = "trial-" + secrets.token_hex(3)
@@ -827,6 +921,21 @@ class Panel:
 
     def flow_screen(self, flow, error=None):
         proto = flow["proto"]
+        if flow["type"] == "dnstt_setup":
+            domain, tns = self._dnstt_proposed(self.state())
+            prompt = (
+                "📡 Delegated domain?\n"
+                f"<i>The zone clients query, e.g. <code>{esc(domain)}</code></i>"
+                if flow["step"] == 0 else
+                "🌐 Nameserver name?\n"
+                f"<i>The A record name, outside that zone, e.g. "
+                f"<code>{esc(tns)}</code></i>")
+            lines = [f"🛰 <b>Setup DNSTT</b> · step {flow['step'] + 1}/2",
+                     ""]
+            if error:
+                lines += [f"🟡 {esc(error)}", ""]
+            lines.append(prompt)
+            return fit(lines), kb([btn("✖️ Cancel", "cancel")])
         if flow["type"] == "renew":
             prompt = (f"♻️ Renew <code>{esc(flow['name'])}</code>\n\n"
                       "📅 Extra days?\n<i>e.g. 30</i>")
@@ -848,6 +957,23 @@ class Panel:
         """(screen, finished). Validation errors re-ask the same step."""
         text = (text or "").strip()
         proto = flow["proto"]
+        if flow["type"] == "dnstt_setup":
+            value = text.strip().lower().rstrip(".")
+            if not self.mg.DOMAIN_RE.match(value):
+                return self.flow_screen(
+                    flow, f"that does not look like a domain: {value}"), False
+            if flow["step"] == 0:
+                flow["data"]["ns"] = value
+                flow["step"] = 1
+                return self.flow_screen(flow), False
+            try:
+                ns, tns = self.mg._dnstt_names(
+                    self.state(), flow["data"]["ns"], value)
+            except Exception as exc:
+                flow["step"] = 0
+                flow["data"] = {}
+                return self.flow_screen(flow, str(exc)), False
+            return self.do_dnstt_setup(ns, tns), True
         try:
             if flow["type"] == "renew":
                 days = _number(text, "days", positive=True)
@@ -961,6 +1087,21 @@ class Panel:
         if action == "ports":
             return self.ports_screen(), None, False
         if action == "dnstt":
+            sub = parts[1] if len(parts) > 1 else None
+            if sub == "setup":
+                return self.dnstt_setup_screen(), None, True
+            if sub == "defaults":
+                return self.do_dnstt_setup(), None, True
+            if sub == "custom":
+                flow = {"type": "dnstt_setup", "proto": "dnstt",
+                        "step": 0, "data": {}}
+                return self.flow_screen(flow), flow, False
+            if sub == "restart":
+                return self.do_dnstt_restart(), None, True
+            if sub == "disable":
+                return self.dnstt_disable_confirm(), None, False
+            if sub == "disableyes":
+                return self.do_dnstt_disable(), None, True
             return self.dnstt_screen(), None, False
         if action == "ovpnfiles":
             return self.ovpn_files_screen(), None, False
@@ -983,6 +1124,9 @@ class Panel:
                 None, False
         if action == "show":
             return self.show_screen(proto, parts[2]), None, False
+        if action in ("create", "trial") and proto == "dnstt" and \
+                not self.state().get("dnstt", {}).get("enabled"):
+            return self.dnstt_setup_prompt(), None, True
         if action == "create":
             flow = {"type": "create", "proto": proto, "step": 0,
                     "data": {}}

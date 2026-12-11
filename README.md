@@ -123,7 +123,8 @@ NS   t.vpn.example.com    ->  tns.vpn.example.com
 ```
 
 No AAAA record, and nothing else under `t.vpn.example.com`.
-Then open `menu` → **DNSTT** → Setup / reconfigure. That menu also
+Then open `menu` → **DNSTT** → Setup / reconfigure, or tap
+**Setup DNSTT** in the Telegram panel. That menu also
 creates DNSTT accounts (ordinary SSH accounts, with a DNSTT card),
 shows status and the DNS records, and can restart or disable it.
 

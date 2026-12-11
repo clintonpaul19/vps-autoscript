@@ -4298,6 +4298,26 @@ def _print_dnstt_records(ns, tns, ip, pubkey):
           "only as good as the resolver in the middle.")
 
 
+def _dnstt_names(state, ns=None, tns=None):
+    """Validated (delegated zone, nameserver name), with the t./tns.
+    defaults. Shared by the terminal menu and the Telegram panel, so
+    both refuse exactly the same names."""
+    domain = state["domain"].lower()
+    ns = (ns or f"t.{domain}").strip().lower().rstrip(".")
+    tns = (tns or f"tns.{domain}").strip().lower().rstrip(".")
+    for label, value in (("NS domain", ns), ("nameserver name", tns)):
+        if not DOMAIN_RE.match(value):
+            die(f"that {label} does not look like a domain: {value}")
+    if ns == domain:
+        die(f"refusing to delegate {domain} itself to DNSTT; use a "
+            f"subdomain such as t.{domain}")
+    if tns == ns or tns.endswith("." + ns):
+        die(f"the nameserver name {tns} must not be under the delegated "
+            f"zone {ns}: resolvers would need the zone to find the "
+            f"server that serves it")
+    return ns, tns
+
+
 def dnstt(state, action, ns=None, tns=None):
     action = (action or "status").strip().lower()
     if action == "show":
@@ -4362,19 +4382,7 @@ def dnstt(state, action, ns=None, tns=None):
         return
     if action != "setup":
         die("dnstt takes setup, status, restart or disable")
-    domain = state["domain"].lower()
-    ns = (ns or f"t.{domain}").strip().lower().rstrip(".")
-    tns = (tns or f"tns.{domain}").strip().lower().rstrip(".")
-    for label, value in (("NS domain", ns), ("nameserver name", tns)):
-        if not DOMAIN_RE.match(value):
-            die(f"that {label} does not look like a domain: {value}")
-    if ns == domain:
-        die(f"refusing to delegate {domain} itself to DNSTT; use a "
-            f"subdomain such as t.{domain}")
-    if tns == ns or tns.endswith("." + ns):
-        die(f"the nameserver name {tns} must not be under the delegated "
-            f"zone {ns}: resolvers would need the zone to find the "
-            f"server that serves it")
+    ns, tns = _dnstt_names(state, ns, tns)
     ip = _mux_ipv4()
     if not ip or ip == "0.0.0.0":
         ip = server_ipv4()
