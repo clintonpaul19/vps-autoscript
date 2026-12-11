@@ -29,7 +29,7 @@ set -Eeuo pipefail
 REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main}"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py or telegram_bot.py changes.
-MANAGE_SHA256="0d49e3c88d99ff81da27bcae7b75ff8220c338f24f7033e796a46c00790cff8c"
+MANAGE_SHA256="0af3caae22a0ba5cecc4ddbd4337e3db1fc8321141b0924001406b8599a8db32"
 WS_SHA256="361dc3fa20555cf47856076dd5f22de8c5e79a939075dab6d5adaad8c78b68aa"
 TELEGRAM_SHA256="44e4eaeaf9373a2cef3ea0983e48c1a142700f75631f76e70158f5c2a4aac7e2"
 
@@ -117,6 +117,9 @@ systemctl enable --now sysstat || warn "sysstat service would not start; sar his
 # deliberate setup keeps our own unit; the distro iodined unit, which we
 # never use, stays off either way.
 systemctl disable --now iodined.service >/dev/null 2>&1 || true
+# The distro unit starts once on package install, fails for want of a
+# domain, and stays in "systemctl --failed" forever unless reset.
+systemctl reset-failed iodined.service >/dev/null 2>&1 || true
 
 # --- IPv4, forced (a dual-stack VPS must not end up configured for IPv6) --
 SERVER_IPV4="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"

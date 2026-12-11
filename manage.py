@@ -441,7 +441,7 @@ def render_xray(state, restart=True):
             if result.returncode != 0:
                 die("xray rejected the rendered config, keeping the old one:\n"
                     + (result.stdout + result.stderr).strip())
-        # 0644, as in v1: the official unit runs as nobody and must be able
+        # 0644, as in v1: the official unit runs unprivileged and must be able
         # to read it. The accounts in it are the reason the box should have
         # no other local users.
         _ensure_log_dir()  # -test may have created the log as root
@@ -1779,13 +1779,20 @@ PORT_TABLE = [
     ("tcp", "2053", "nginx gRPC TLS: vmess-grpc vless-grpc trojan-grpc"),
     ("tcp", "1080", "SOCKS5 (dante), SSH username/password"),
     ("tcp+udp", "1194", "OpenVPN"), ("tcp+udp", "8388", "Shadowsocks direct"),
-    ("udp", "127.0.0.1:7100/7200/7300", "badvpn-udpgw (through the tunnel)"),
+    ("tcp", "127.0.0.1:7100/7200/7300", "udpgw gateway, TCP (through the tunnel)"),
     ("tcp", "127.0.0.1:10001-10007", "Xray WS and gRPC inbounds (loopback)"),
     ("tcp", "127.0.0.1:10012/10015", "OpenVPN-WS and SSH-WS proxies (loopback)"),
     ("tcp", "127.0.0.1:10080", "nginx default site (loopback)"),
     ("tcp", "127.0.0.1:10085", "Xray stats API (loopback only)"),
     ("udp", "53", "SlowDNS, only if the optional setup was run"),
 ]
+
+
+def _unit_active(unit):
+    if TEST_MODE:
+        return False
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit],
+                          capture_output=True).returncode == 0
 
 
 def ports_report():
@@ -1797,6 +1804,10 @@ def ports_report():
               if n in listening["tcp"] or n in listening["udp"]]
         mark = "up" if numbers and len(up) == len(numbers) else (
             "partly up" if up else "not listening")
+        if what.startswith("SlowDNS"):
+            # systemd-resolved holds 127.0.0.53:53 on every Ubuntu box, so
+            # port 53 alone proves nothing; only our unit does.
+            mark = "up" if _unit_active("vps-autoscript-slowdns") else "off"
         print(f"{proto:<7} {ports:<28} {what}  [{mark}]")
 
 
@@ -2400,11 +2411,14 @@ def slowdns(state, action, extra=()):
 
 def udp_status():
     ports = listening_ports()
-    for port, what in ((7100, "badvpn-udpgw"), (7200, "badvpn-udpgw"),
-                       (7300, "badvpn-udpgw"), (1194, "OpenVPN UDP"),
-                       (8388, "Shadowsocks UDP"), (53, "SlowDNS (optional)")):
-        print(f"udp {port:<6} {what:<20} "
-              f"{'listening' if port in ports['udp'] else 'not listening'}")
+    # udpgw is a TCP gateway carrying UDP, not a UDP listener.
+    for proto, port, what in (("tcp", 7100, "udpgw"), ("tcp", 7200, "udpgw"),
+                              ("tcp", 7300, "udpgw"), ("udp", 1194, "OpenVPN UDP"),
+                              ("udp", 8388, "Shadowsocks UDP")):
+        print(f"{proto} {port:<6} {what:<20} "
+              f"{'listening' if port in ports[proto] else 'not listening'}")
+    print(f"udp {53:<6} {'SlowDNS (optional)':<20} "
+          f"{'listening' if _unit_active('vps-autoscript-slowdns') else 'off'}")
     for unit in OPTIONAL_SERVICES + ["danted"]:
         if ("udpgw" in unit or "udp" in unit or unit == "danted") \
                 and unit_exists(unit):
