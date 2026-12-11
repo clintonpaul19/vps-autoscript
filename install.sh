@@ -30,7 +30,7 @@
 # rclone for backups, UFW, BBR, swap, and systemd timers for limit
 # enforcement, expiry pruning, autobackup and optional daily reboot.
 #
-# Supported: Ubuntu 22.04, x86_64 (fresh VPS recommended; other
+# Supported: Ubuntu 22.04 and 24.04, x86_64 (fresh VPS recommended; other
 # architectures are refused before anything is changed, because the
 # Hysteria2 binary is pinned for amd64 only). Run as root:
 #   ./install.sh
@@ -43,7 +43,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/vps-a
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py or udp53_mux.py changes.
-MANAGE_SHA256="3279e51b662c580fec451521cdb9fceb43b5010602601fa6d064cb0063922b6b"
+MANAGE_SHA256="a7e61ee9f152b23c749d42957195b4cf72336ecffbcaff6f291ec7add1710c45"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
 TELEGRAM_SHA256="716cd0276313e161faa486715624cba4a96fbfd81beb7109286fb255260c9129"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
@@ -109,10 +109,10 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 # --- releases like 22.04.5 still match 22.04) ---------------------------
 # shellcheck disable=SC1091
 source /etc/os-release
-if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "22.04" ]]; then
-    die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 22.04 only; refusing cleanly instead of half-installing."
+if [[ "${ID:-}" != "ubuntu" || ( "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" ) ]]; then
+    die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 22.04 and 24.04 only; refusing cleanly instead of half-installing."
 fi
-log "Ubuntu 22.04 confirmed (${PRETTY_NAME})"
+log "Ubuntu $VERSION_ID confirmed (${PRETTY_NAME})"
 
 # x86_64 only, said before the domain is even asked for and before any
 # package or config is touched. The Hysteria2 binary above is pinned by
@@ -159,7 +159,7 @@ log "Domain: $DOMAIN"
 # --- no timezone change --------------------------------------------------
 # Notes on names other scripts get wrong: the time daemon is "chrony"
 # (not chronyd), Python is python3, stunnel is stunnel4, Dante is
-# dante-server, and there is no badvpn package in Ubuntu 22.04 at all.
+# dante-server, and there is no badvpn package in Ubuntu at all.
 # iodine (the old SlowDNS) installs disabled and stays that way: UDP 53
 # belongs to the Hysteria2/DNSTT multiplexer now, and slowdns-setup.sh
 # refuses while that unit exists. dante starts only once its real
@@ -173,9 +173,9 @@ apt-get -o DPkg::Lock::Timeout=600 install -y \
     ca-certificates curl wget unzip jq openssl python3 ssl-cert \
     nginx certbot haproxy dropbear openvpn easy-rsa stunnel4 \
     dante-server iodine rclone vnstat fail2ban chrony haveged sysstat \
-    iptables iproute2 dnsutils cron ufw logrotate
+    iptables iproute2 dnsutils cron ufw logrotate rsyslog
 
-systemctl enable --now chrony haveged
+systemctl enable --now chrony haveged rsyslog
 # sysstat ships with collection switched off in its defaults file.
 if [[ -f /etc/default/sysstat ]]; then
     sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
@@ -356,7 +356,26 @@ ClientAliveCountMax 3
 Banner $STATE_DIR/banner.txt
 EOF
 sshd -t
-systemctl restart ssh
+# Ubuntu 24.04 socket-activates SSH: ssh.socket holds port 22 alone and
+# sshd ignores the Port lines above, so 2222/2223 would never listen and
+# ssh.service would sit inactive until the first login. Switch to the
+# traditional service when the socket is enabled (22.04 normally is not).
+# Existing sessions survive (KillMode=process); if the service will not
+# come up, put the socket back rather than leave the box without SSH.
+if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+    log "SSH is socket-activated; switching to the ssh service for 22/2222/2223"
+    systemctl disable ssh.socket
+    systemctl enable ssh
+    systemctl stop ssh.socket
+    if ! systemctl restart ssh; then
+        warn "ssh service would not start; restoring ssh.socket"
+        systemctl enable --now ssh.socket || true
+        die "could not switch SSH from socket activation; socket restored, see: journalctl -u ssh"
+    fi
+else
+    systemctl enable ssh >/dev/null 2>&1 || true
+    systemctl restart ssh
+fi
 
 # --- Dropbear: distro package, not an old source build ---------------------
 log "Configuring Dropbear on 109/143"
@@ -833,7 +852,7 @@ WantedBy=multi-user.target
 EOF
 
 # --- UDP gateway (7100/7200/7300) ------------------------------------------
-# Ubuntu 22.04 has no badvpn package, and the usual alternative in these
+# Ubuntu has no badvpn package, and the usual alternative in these
 # scripts is an unlabelled binary pulled from somebody's GitHub. This is
 # an original implementation of the same wire protocol tunnel apps
 # speak (2-byte little-endian length, flags, little-endian connection
@@ -1026,7 +1045,7 @@ if [[ ! -s "$STATE_DIR/pki/pki/ca.crt" ]]; then
         ./easyrsa build-ca nopass
         ./easyrsa build-server-full server nopass
     )
-    openvpn --genkey --secret "$STATE_DIR/pki/ta.key"
+    openvpn --genkey secret "$STATE_DIR/pki/ta.key"
 fi
 install -m 644 "$STATE_DIR/pki/pki/ca.crt" /etc/openvpn/server/ca.crt
 install -m 644 "$STATE_DIR/pki/pki/issued/server.crt" /etc/openvpn/server/server.crt
@@ -1351,8 +1370,8 @@ chmod 755 "$LIB_DIR/hysteria"
 # DNSTT from source, and only when it is actually missing or the pin has
 # moved: git and a Go toolchain are a few hundred megabytes a 1 GB VPS
 # should not be given on every rerun for nothing. Ubuntu 22.04's default
-# golang is too old for DNSTT's go.mod (go 1.21); jammy packages
-# golang-1.23 alongside it. Both binaries are built -- the client costs
+# golang is too old for DNSTT's go.mod (go 1.21); both 22.04 and 24.04
+# package golang-1.23 alongside it, so that is what is used on either. Both binaries are built -- the client costs
 # one more small build and is what an admin tests the tunnel with.
 DNSTT_MARKER="$LIB_DIR/dnstt.version"
 if [[ -x "$LIB_DIR/dnstt-server" && -x "$LIB_DIR/dnstt-client" ]] \
