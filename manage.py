@@ -87,6 +87,12 @@ WEBROOT = os.environ.get("VPS_AUTOSCRIPT_WEBROOT", "/var/www/html")
 SYSTEMD_DIR = os.environ.get("VPS_AUTOSCRIPT_SYSTEMD_DIR", "/etc/systemd/system")
 SHADOW_PATH = os.environ.get("VPS_AUTOSCRIPT_SHADOW", "/etc/shadow")
 AUTH_LOG = os.environ.get("VPS_AUTOSCRIPT_AUTH_LOG", "/var/log/auth.log")
+DANTE_LOG = os.environ.get("VPS_AUTOSCRIPT_DANTE_LOG",
+                           "/var/log/vps-autoscript/danted.log")
+OPENVPN_PENDING = os.environ.get(
+    "VPS_AUTOSCRIPT_OPENVPN_PENDING",
+    "/run/vps-autoscript/openvpn-pending.json")
+OPENVPN_MGMT = {"tcp": 10020, "udp": 10021}
 SLOWDNS_SETUP = os.environ.get(
     "VPS_AUTOSCRIPT_SLOWDNS_SETUP",
     "/usr/local/lib/vps-autoscript/slowdns-setup.sh")
@@ -2184,25 +2190,329 @@ def enforce_ssh(state, sessions=None):
     return actions
 
 
-def watch_sessions():
-    """Kill excess SSH sessions within about a second of login.
+# --- All-protocol limit enforcement ---------------------------------------
+# Each daemon allows a different honest mechanism. Xray is counted in
+# distinct source IPs (one phone opens many connections) and has no
+# kick-one-IP API, so sharing past the limit disables the account.
+# Hysteria reports devices and can kick an account. OpenVPN can refuse
+# in client-connect, before the tunnel is usable, and its loopback
+# management interface can kill a specific client id if a limit is
+# lowered or two logins race. Dante has no kick API and a SOCKS
+# connection is not a user session, so SOCKS is distinct source IPs
+# from its connect log, with excess IPs dropped at the firewall.
 
-    Dropbear has no per-user session limit and no PAM in this build, and
-    the username only exists inside the encrypted SSH handshake, so no
-    proxy in front of it can refuse a login before auth. The closest
-    honest equivalent is watching continuously: as soon as an account
-    is over its limit, the newest sessions are terminated, long before
-    they can carry useful traffic. A space frees the moment an existing
-    session disconnects.
+
+def xray_ip_violations(state, log_seen=None):
+    limited = [a for a in state["xray"]
+               if a.get("ip_limit") and is_active(a)]
+    if not limited:
+        return []
+    if log_seen is None:
+        log_seen = parse_access_log(read_access_log_tail())
+    out = []
+    for acct in limited:
+        ips = online_ips(acct, log_seen)
+        if len(ips) > acct["ip_limit"]:
+            out.append((acct, ips))
+    return out
+
+
+def enforce_xray_ip_limits(state, log_seen=None):
+    violations = xray_ip_violations(state, log_seen)
+    if not violations:
+        return []
+    wanted = {(a["protocol"], a["name"]): ips for a, ips in violations}
+    if not TEST_MODE:
+        state = load_state()  # do not overwrite usage the timer just saved
+    actions = []
+    for acct in state["xray"]:
+        ips = wanted.get((acct["protocol"], acct["name"]))
+        if not ips or acct.get("disabled"):
+            continue
+        reason = (f"IP limit: {len(ips)} addresses "
+                  f"({', '.join(sorted(ips))}) over a limit of "
+                  f"{acct['ip_limit']}")
+        acct["disabled"] = True
+        acct["disabled_reason"] = reason
+        actions.append(f"disabled {acct['protocol']} {acct['name']}: {reason}")
+    if actions and not TEST_MODE:
+        save_state(state)
+        render_xray(state)
+    return actions
+
+
+def enforce_hysteria_devices(state, devices=None):
+    if not any(a.get("ip_limit") and is_active(a)
+               for a in state.get("hysteria", [])):
+        return []
+    if devices is None:
+        devices = _hysteria_devices(state)
+    actions = []
+    for acct in state.get("hysteria", []):
+        if not is_active(acct) or not acct.get("ip_limit") or not devices:
+            continue
+        count = devices.get(acct["name"], 0)
+        if count > acct["ip_limit"]:
+            if TEST_MODE or _hysteria_kick(state, [acct["name"]]):
+                actions.append(f"kicked hysteria {acct['name']}: {count} "
+                               f"devices over a limit of {acct['ip_limit']}")
+            else:
+                actions.append(f"hysteria {acct['name']} has {count} devices "
+                               f"over a limit of {acct['ip_limit']}, but the "
+                               f"stats API would not kick them")
+    return actions
+
+
+def openvpn_clients_detailed(paths=None):
+    """[{proto,user,real,client_id,connected}] from status-version 2."""
+    clients = []
+    for path in (OPENVPN_STATUS_LOGS if paths is None else paths):
+        proto = "udp" if "udp" in os.path.basename(path) else "tcp"
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.startswith("CLIENT_LIST,"):
+                continue
+            f = line.split(",")
+            if len(f) < 3:
+                continue
+            def num(i):
+                try:
+                    return int(f[i])
+                except (IndexError, ValueError):
+                    return 0
+            clients.append({"proto": proto, "user": f[9] if len(f) > 9 and f[9] else f[1],
+                            "real": f[2], "connected": num(8),
+                            "client_id": num(10)})
+    return clients
+
+
+def openvpn_excess(state, clients):
+    limits = {a["name"]: a for a in state["ssh"]}
+    by_user = {}
+    for c in clients:
+        by_user.setdefault(c["user"], []).append(c)
+    excess = []
+    for user, mine in by_user.items():
+        acct = limits.get(user)
+        if not acct:
+            continue
+        mine = sorted(mine, key=lambda c: (c["connected"], c["client_id"]))
+        if not is_active(acct):
+            excess += mine
+        elif acct.get("ip_limit"):
+            excess += mine[acct["ip_limit"]:]
+    return excess
+
+
+def _openvpn_kill(client):
+    port = OPENVPN_MGMT.get(client["proto"])
+    if not port or not client.get("client_id"):
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+            s.settimeout(3)
+            try:
+                s.recv(4096)
+            except OSError:
+                pass
+            s.sendall(f"client-kill {client['client_id']}\nquit\n".encode())
+            return b"ERROR" not in s.recv(4096)
+    except OSError:
+        return False
+
+
+def enforce_openvpn(state, clients=None):
+    clients = openvpn_clients_detailed() if clients is None else clients
+    actions = []
+    for c in openvpn_excess(state, clients):
+        ok = True if TEST_MODE else _openvpn_kill(c)
+        actions.append(f"openvpn {c['user']}: {'killed' if ok else 'could not kill'} "
+                       f"excess {c['proto']} client {c['client_id']} from {c['real']}")
+    return actions
+
+
+def openvpn_client_connect(state, env=None, clients=None, now=None):
+    """0 to allow, 1 to refuse. Runs from OpenVPN client-connect.
+
+    A short pending registry under a lock covers simultaneous TCP/UDP
+    logins whose status-file entry has not appeared yet.
     """
+    env = os.environ if env is None else env
+    user = env.get("username") or env.get("common_name") or ""
+    acct = next((a for a in state["ssh"] if a["name"] == user), None)
+    if not acct:
+        return 0  # PAM authenticated it; do not break unknown local users
+    if not is_active(acct):
+        return 1
+    limit = acct.get("ip_limit") or 0
+    if not limit:
+        return 0
+    now = time.time() if now is None else now
+    real = f"{env.get('trusted_ip','')}:{env.get('trusted_port','')}"
+    lock_fh = None
+    try:
+        if not TEST_MODE:
+            import fcntl
+            os.makedirs(os.path.dirname(OPENVPN_PENDING), exist_ok=True)
+            lock_fh = open(OPENVPN_PENDING + ".lock", "w")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        live = [c for c in (openvpn_clients_detailed() if clients is None else clients)
+                if c["user"] == user]
+        pending = []
+        try:
+            with open(OPENVPN_PENDING, encoding="utf-8") as fh:
+                pending = [p for p in json.load(fh)
+                           if now - p.get("at", 0) < 15]
+        except (OSError, ValueError):
+            pending = []
+        live_reals = {c["real"] for c in live}
+        extra = [p for p in pending if p.get("user") == user
+                 and p.get("real") not in live_reals and p.get("real") != real]
+        if len(live) + len(extra) >= limit:
+            return 1
+        pending.append({"user": user, "real": real, "at": now})
+        try:
+            os.makedirs(os.path.dirname(OPENVPN_PENDING), exist_ok=True)
+            atomic_write(OPENVPN_PENDING, json.dumps(pending) + "\n", 0o600)
+        except OSError:
+            pass
+        return 0
+    finally:
+        if lock_fh:
+            lock_fh.close()
+
+
+def parse_dante_log(text, users=None, now=None, window_minutes=10):
+    """{user: [source IPs in first-seen order]} from Dante connect lines."""
+    now = now or datetime.datetime.now()
+    cutoff = now - datetime.timedelta(minutes=window_minutes)
+    seen = {}
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if "block" in low or not ("connect" in low or "pass" in low
+                                  or "udpassociate" in low):
+            continue
+        when = None
+        m = re.search(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})", line)
+        if m:
+            try:
+                when = datetime.datetime(*map(int, m.groups()))
+            except ValueError:
+                pass
+        else:
+            m = re.search(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+                          r"(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})", line)
+            if m:
+                try:
+                    when = datetime.datetime.strptime(
+                        f"{now.year} {m.group(1)} {m.group(2)} {m.group(3)}:"
+                        f"{m.group(4)}:{m.group(5)}", "%Y %b %d %H:%M:%S")
+                    if when > now + datetime.timedelta(days=1):
+                        when = when.replace(year=now.year - 1)
+                except ValueError:
+                    pass
+        if when is not None and when < cutoff:
+            continue
+        ips = re.findall(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?:[.:]\d+)?\b", line)
+        ips = [i for i in ips if all(int(x) <= 255 for x in i.split("."))]
+        if not ips:
+            continue
+        user = None
+        if users:
+            for name in users:
+                if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", line):
+                    user = name
+                    break
+        if not user:
+            m = re.search(r"\buser(?:name)?[=:\s]+([\w.-]+)", line)
+            user = m.group(1) if m else None
+        if user and ips[0] not in seen.setdefault(user, []):
+            seen[user].append(ips[0])
+    return seen
+
+
+def socks_excess_ips(state, seen):
+    allowed, excess = set(), set()
+    for acct in state["ssh"]:
+        ips = seen.get(acct["name"], [])
+        if not is_active(acct):
+            excess.update(ips)
+        elif acct.get("ip_limit"):
+            allowed.update(ips[:acct["ip_limit"]])
+            excess.update(ips[acct["ip_limit"]:])
+        else:
+            allowed.update(ips)
+    # A shared/CGNAT address that is within another account's limit is
+    # never firewall-blocked: that would punish a legitimate user.
+    return excess - allowed
+
+
+def _sync_socks_firewall(ips):
+    chain = "VPS-SOCKS-LIMIT"
+    def run(*args):
+        return subprocess.run(["iptables", *args], capture_output=True,
+                              text=True, timeout=10)
+    run("-N", chain)
+    if run("-C", "INPUT", "-p", "tcp", "--dport", "1080", "-j", chain).returncode:
+        run("-I", "INPUT", "1", "-p", "tcp", "--dport", "1080", "-j", chain)
+    current = set(re.findall(r"-s (\d+\.\d+\.\d+\.\d+)/32",
+                             run("-S", chain).stdout))
+    if current == set(ips):
+        return []
+    run("-F", chain)
+    for ip in sorted(ips):
+        run("-A", chain, "-s", f"{ip}/32", "-j", "DROP")
+    return [f"socks5: excess source IPs dropped on 1080: "
+            f"{', '.join(sorted(ips)) or 'none'}"]
+
+
+def enforce_socks(state, seen=None):
+    if seen is None:
+        try:
+            with open(DANTE_LOG, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, fh.tell() - 2 * 1024 * 1024))
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            return []
+        seen = parse_dante_log(text, [a["name"] for a in state["ssh"]])
+    ips = socks_excess_ips(state, seen)
+    if TEST_MODE:
+        return [f"socks5 excess: {ip}" for ip in sorted(ips)]
+    return _sync_socks_firewall(ips)
+
+
+def watch_sessions():
+    """Continuous limit watcher for every protocol.
+
+    SSH every second (Dropbear has no per-user limit and the username is
+    encrypted until auth, so newest excess sessions die at once).
+    Xray IPs, Hysteria devices, OpenVPN clients and SOCKS5 source IPs
+    every five seconds. Quotas and expiry stay with the 15-second
+    timer, so Hysteria clear=1 traffic is never double-counted here.
+    """
+    tick = 0
     while True:
         try:
-            for action in enforce_ssh(load_state()):
+            state = load_state()
+            actions = enforce_ssh(state)
+            if tick % 5 == 0:
+                for fn in (enforce_xray_ip_limits, enforce_hysteria_devices,
+                           enforce_openvpn, enforce_socks):
+                    try:
+                        actions += fn(state)
+                    except Exception as exc:
+                        print(f"watch-sessions {fn.__name__}: {exc}", flush=True)
+            for action in actions:
                 print(action, flush=True)
         except Exception as exc:  # keep watching through a state rewrite
             print(f"watch-sessions: {exc}", flush=True)
+        tick += 1
         time.sleep(1)
-
 
 def enforce(state, counters=None, log_seen=None, sessions=None,
             check_ips=True, quiet=False, hysteria_traffic=None,
@@ -4559,6 +4869,8 @@ def build_parser():
                    help="write hysteria.yaml without restarting the unit "
                         "(a missing unit is never an error)")
     sub.add_parser("refresh-openvpn-clients")
+    p = sub.add_parser("openvpn-client-connect")
+    p.add_argument("file", nargs="?")
     p = sub.add_parser("list"); p.add_argument("--brief", action="store_true")
     p = sub.add_parser("show"); p.add_argument("kind"); p.add_argument("name")
     p = sub.add_parser("add-ssh"); p.add_argument("name")
@@ -4705,6 +5017,8 @@ def main(argv=None):
         enforce(state)
     elif command == "watch-sessions":
         watch_sessions()
+    elif command == "openvpn-client-connect":
+        return openvpn_client_connect(state)
     elif command == "online":
         online(state, normalize_kind(args.kind) if args.kind else None)
     elif command == "check-limit":
