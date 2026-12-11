@@ -1,124 +1,422 @@
 #!/usr/bin/env python3
-"""Account manager for vps-autoscript.
+"""Account and service manager for vps-autoscript.
 
-Original code. State lives in one JSON file; the Xray config is rendered
-from that state, tested with the xray binary when present, and only then
-moved into place. Nothing here phones home.
+Original code. One JSON state file is the source of truth; the Xray config
+is rendered from that state, tested with the xray binary when present, and
+only then moved into place. Nothing here phones home: the only network
+calls are the ones an operator explicitly asks for (certbot, a DNS check).
+
+Layout this file expects (created by install.sh):
+
+  HAProxy  TLS 443/8443/2096/2087 and HTTP 80/8080/8880, routing by path
+           with PROXY protocol v2 to the loopback Xray WebSocket inbounds
+           (/vmess 10001, /vless 10002, /trojan 10003, /ss 10004), the
+           SSH/OpenVPN WebSocket proxies (/ssh-ws 10015, /ovpn-ws 10012),
+           and everything else to nginx on 127.0.0.1:10080.
+  nginx    gRPC over TLS on 2053 (/vmess-grpc 10005, /vless-grpc 10006,
+           /trojan-grpc 10007), ACME webroot and client downloads.
+  Xray     the inbounds above, Shadowsocks direct on 8388 (TCP/UDP), and
+           a loopback StatsService API on 127.0.0.1:10085.
+  SSH      OpenSSH 22/2222/2223, Dropbear 109/143, stunnel 445/777,
+           OpenVPN TCP/UDP 1194, badvpn-udpgw on 127.0.0.1:7100/7200/7300.
+
+Environment overrides (used by the local tests, harmless in production):
+VPS_AUTOSCRIPT_STATE, VPS_AUTOSCRIPT_XRAY_CONFIG, VPS_AUTOSCRIPT_XRAY_BIN,
+VPS_AUTOSCRIPT_XRAY_ACCESS_LOG, VPS_AUTOSCRIPT_ETC_DIR,
+VPS_AUTOSCRIPT_DOWNLOAD_TOKEN, VPS_AUTOSCRIPT_TELEGRAM_ENV,
+VPS_AUTOSCRIPT_WEBROOT, VPS_AUTOSCRIPT_SYSTEMD_DIR, VPS_AUTOSCRIPT_SHADOW,
+and VPS_AUTOSCRIPT_TEST=1, which drops the root requirement and skips
+system-mutating commands (systemctl, useradd, certbot and friends) so the
+state/config logic can be unit-tested in a temp directory.
 """
 import argparse
 import base64
 import datetime
+import getpass
+import hashlib
+import ipaddress
 import json
 import os
 import pwd
 import re
 import secrets
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 
-STATE_PATH = os.environ.get("VPS_AUTOSCRIPT_STATE", "/etc/vps-autoscript/state.json")
-XRAY_CONFIG = os.environ.get("VPS_AUTOSCRIPT_XRAY_CONFIG", "/usr/local/etc/xray/config.json")
+TEST_MODE = os.environ.get("VPS_AUTOSCRIPT_TEST") == "1"
+ETC_DIR = os.environ.get("VPS_AUTOSCRIPT_ETC_DIR", "/etc/vps-autoscript")
+STATE_PATH = os.environ.get("VPS_AUTOSCRIPT_STATE", f"{ETC_DIR}/state.json")
+XRAY_CONFIG = os.environ.get("VPS_AUTOSCRIPT_XRAY_CONFIG",
+                             "/usr/local/etc/xray/config.json")
 XRAY_BIN = os.environ.get("VPS_AUTOSCRIPT_XRAY_BIN", "/usr/local/bin/xray")
+XRAY_API = os.environ.get("VPS_AUTOSCRIPT_XRAY_API", "127.0.0.1:10085")
+ACCESS_LOG = os.environ.get("VPS_AUTOSCRIPT_XRAY_ACCESS_LOG",
+                            "/var/log/vps-autoscript/xray-access.log")
+DOWNLOAD_TOKEN_PATH = os.environ.get("VPS_AUTOSCRIPT_DOWNLOAD_TOKEN",
+                                     f"{ETC_DIR}/download-token")
+TELEGRAM_ENV = os.environ.get("VPS_AUTOSCRIPT_TELEGRAM_ENV",
+                              f"{ETC_DIR}/telegram.env")
+TLS_DIR = os.environ.get("VPS_AUTOSCRIPT_TLS_DIR", f"{ETC_DIR}/tls")
+TLS_REFRESH = os.environ.get(
+    "VPS_AUTOSCRIPT_TLS_REFRESH", "/usr/local/lib/vps-autoscript/tls-refresh.sh")
+WEBROOT = os.environ.get("VPS_AUTOSCRIPT_WEBROOT", "/var/www/html")
+SYSTEMD_DIR = os.environ.get("VPS_AUTOSCRIPT_SYSTEMD_DIR", "/etc/systemd/system")
+SHADOW_PATH = os.environ.get("VPS_AUTOSCRIPT_SHADOW", "/etc/shadow")
+SLOWDNS_SETUP = os.environ.get(
+    "VPS_AUTOSCRIPT_SLOWDNS_SETUP",
+    "/usr/local/lib/vps-autoscript/slowdns-setup.sh")
+REPO_RAW = os.environ.get(
+    "VPS_AUTOSCRIPT_RAW",
+    "https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main")
+OPENVPN_STATUS_LOGS = os.environ.get(
+    "VPS_AUTOSCRIPT_OPENVPN_STATUS",
+    "/var/log/openvpn-tcp-status.log,/var/log/openvpn-udp-status.log").split(",")
 
+SS_METHOD = "aes-256-gcm"
 PROTOCOLS = {
-    "vmess": {"port": 10001, "path": "/vmess"},
-    "vless": {"port": 10002, "path": "/vless"},
-    "trojan": {"port": 10003, "path": "/trojan"},
+    "vmess": {"ws_port": 10001, "path": "/vmess",
+              "grpc_port": 10005, "grpc_service": "vmess-grpc"},
+    "vless": {"ws_port": 10002, "path": "/vless",
+              "grpc_port": 10006, "grpc_service": "vless-grpc"},
+    "trojan": {"ws_port": 10003, "path": "/trojan",
+               "grpc_port": 10007, "grpc_service": "trojan-grpc"},
+    "shadowsocks": {"ws_port": 10004, "path": "/ss",
+                    "grpc_port": None, "grpc_service": None},
 }
-SERVICES = ["ssh", "dropbear", "nginx", "xray", "ssh-ws",
-            "openvpn-server@server-tcp", "openvpn-server@server-udp",
-            "vnstat", "fail2ban", "chrony"]
+ALIASES = {"ss": "shadowsocks", "shadow-socks": "shadowsocks"}
+# Units the installer always provides, plus ones whose exact name depends
+# on packaging (Ubuntu's stunnel is stunnel4) and which are only reported
+# or restarted when the unit actually exists.
+SERVICES = ["ssh", "dropbear", "haproxy", "nginx", "xray", "ssh-ws",
+            "ovpn-ws", "openvpn-server@server-tcp",
+            "openvpn-server@server-udp", "danted", "vnstat", "fail2ban",
+            "chrony"]
+OPTIONAL_SERVICES = ["stunnel4", "stunnel", "vps-autoscript-stunnel",
+                     "vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
+                     "vps-autoscript-udpgw@7300", "badvpn-udpgw@7100",
+                     "badvpn-udpgw@7200", "badvpn-udpgw@7300",
+                     "vps-autoscript-nat", "vps-autoscript-telegram",
+                     "vps-autoscript-enforce.timer",
+                     "vps-autoscript-prune.timer",
+                     "vps-autoscript-reboot.timer",
+                     "vps-autoscript-backup.timer",
+                     "vps-autoscript-autobackup.timer", "iodine",
+                     "vps-autoscript-slowdns", "udp-custom"]
+EXPECTED_TCP_PORTS = [22, 80, 109, 143, 443, 445, 777, 1080, 1194, 2053, 2087,
+                      2096, 2222, 2223, 8080, 8388, 8443, 8880]
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,30}$")
+DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$")
+ACCOUNT_DEFAULTS = {"quota_bytes": 0, "ip_limit": 0, "used_bytes": 0,
+                    "last_counter": 0, "disabled": False,
+                    "disabled_reason": ""}
+GB = 1024 ** 3  # quotas are sold in "GB"; count 1 GB as 1024 MiB, openly
+
+
+class ManageError(Exception):
+    pass
 
 
 def die(msg):
-    sys.exit(f"error: {msg}")
+    raise ManageError(msg)
 
 
-def load_state():
-    try:
-        with open(STATE_PATH, encoding="utf-8") as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        die(f"no state file at {STATE_PATH}; run install.sh first")
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def system_run(cmd, check=True, **kwargs):
+    """Run a system-mutating command; a no-op success in test mode."""
+    if TEST_MODE:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return subprocess.run(cmd, check=check, **kwargs)
 
 
-def save_state(state):
-    directory = os.path.dirname(STATE_PATH)
+def atomic_write(path, content, mode=0o600):
+    directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-", text=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2)
-            fh.write("\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, STATE_PATH)
+            fh.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
 
 
-def expiry_date(days):
+def normalize_kind(kind):
+    kind = ALIASES.get((kind or "").strip().lower(),
+                       (kind or "").strip().lower())
+    if kind != "ssh" and kind not in PROTOCOLS:
+        die("kind must be ssh, vmess, vless, trojan or shadowsocks (ss)")
+    return kind
+
+
+def check_name(name):
+    if not NAME_RE.match(name or ""):
+        die("name must be lowercase letters, digits, - or _ (2-31 chars)")
+    return name
+
+
+def expiry_date(days, start=None):
     if days <= 0:
         die("days must be a positive number")
-    return (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
+    return ((start or datetime.date.today())
+            + datetime.timedelta(days=days)).isoformat()
 
 
-def is_expired(account):
-    return datetime.date.fromisoformat(account["expiry"]) < datetime.date.today()
+def is_expired(account, today=None):
+    return datetime.date.fromisoformat(account["expiry"]) < (
+        today or datetime.date.today())
+
+
+def is_active(account):
+    return not account.get("disabled") and not is_expired(account)
+
+
+def email_label(account):
+    """Unique Xray stats/log identity: names may repeat across protocols."""
+    return f"{account['protocol']}-{account['name']}"
+
+
+def gb_to_bytes(quota_gb):
+    if quota_gb is None:
+        return 0
+    if quota_gb < 0:
+        die("quota must not be negative (0 means unlimited)")
+    return int(round(quota_gb * GB))
+
+
+def format_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024
+
+
+def check_limit(ip_limit):
+    if ip_limit is None:
+        return 0
+    if ip_limit < 0:
+        die("ip limit must not be negative (0 means unlimited)")
+    return int(ip_limit)
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+def migrate_state(state):
+    """Fill in fields v1 state files do not have; never drops accounts."""
+    state.setdefault("ssh", [])
+    state.setdefault("xray", [])
+    for account in state["ssh"] + state["xray"]:
+        for key, default in ACCOUNT_DEFAULTS.items():
+            account.setdefault(key, default)
+    for account in state["xray"]:
+        account["protocol"] = ALIASES.get(account["protocol"],
+                                          account["protocol"])
+    state.setdefault("speed_limit_mbps", 0)
+    state.setdefault("rclone_remote", "")
+    state.setdefault("telegram_notify", True)
+    state["version"] = 2
+    return state
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as fh:
+            return migrate_state(json.load(fh))
+    except FileNotFoundError:
+        die(f"no state file at {STATE_PATH}; run install.sh first")
+    except json.JSONDecodeError as exc:
+        die(f"state file {STATE_PATH} is not valid JSON: {exc}")
+
+
+def save_state(state):
+    atomic_write(STATE_PATH, json.dumps(state, indent=2) + "\n", 0o600)
+
+
+def find_account(state, kind, name, required=True):
+    kind = normalize_kind(kind)
+    pool = state["ssh"] if kind == "ssh" else [
+        a for a in state["xray"] if a["protocol"] == kind]
+    for account in pool:
+        if account["name"] == name:
+            return account
+    if required:
+        die(f"no {kind} account {name!r}")
+    return None
+
+
+def new_account_fields(quota_gb=0, ip_limit=0):
+    fields = dict(ACCOUNT_DEFAULTS)
+    fields["quota_bytes"] = gb_to_bytes(quota_gb)
+    fields["ip_limit"] = check_limit(ip_limit)
+    return fields
+
+
+def new_secret(protocol):
+    if protocol in ("vmess", "vless"):
+        return str(uuid.uuid4())
+    return secrets.token_urlsafe(18)
+
+
+# --------------------------------------------------------------------------
+# Xray config rendering
+# --------------------------------------------------------------------------
+
+def _clients(state, protocol):
+    clients = []
+    for acct in state["xray"]:
+        if acct["protocol"] != protocol or not is_active(acct):
+            continue
+        label = email_label(acct)
+        if protocol == "vmess":
+            clients.append({"id": acct["secret"], "alterId": 0,
+                            "email": label, "level": 0})
+        elif protocol == "vless":
+            clients.append({"id": acct["secret"], "email": label, "level": 0})
+        elif protocol == "trojan":
+            clients.append({"password": acct["secret"], "email": label,
+                            "level": 0})
+        else:  # shadowsocks multi-user entries
+            clients.append({"password": acct["secret"], "method": SS_METHOD,
+                            "email": label, "level": 0})
+    return clients
+
+
+def _settings(protocol, clients, network="tcp"):
+    if protocol == "shadowsocks":
+        # Xray's schema requires a top-level method/password even in
+        # multi-user mode, where (for non-2022 ciphers, with a method and
+        # password on every user) that top-level password is ignored.
+        # Make it a fresh unrecorded random value on every render, so it
+        # can never become a known, unaccounted credential even on a
+        # build that treats it as a real user.
+        return {"network": network, "method": SS_METHOD,
+                "password": secrets.token_urlsafe(32), "users": clients}
+    settings = {"clients": clients}
+    if protocol == "vless":
+        settings["decryption"] = "none"
+    return settings
+
+
+def _inbound(tag, listen, port, protocol, settings, stream=None):
+    inbound = {"tag": tag, "port": port, "protocol": protocol,
+               "settings": settings,
+               "sniffing": {"enabled": True,
+                            "destOverride": ["http", "tls"]}}
+    if listen:
+        inbound["listen"] = listen
+    if stream:
+        inbound["streamSettings"] = stream
+    return inbound
 
 
 def xray_config(state):
-    inbounds = []
+    inbounds = [{
+        # Loopback control plane for quota/IP accounting. The routing rule
+        # below sends this inbound to Xray's own API handler.
+        "tag": "api", "listen": "127.0.0.1", "port": 10085,
+        "protocol": "dokodemo-door",
+        "settings": {"address": "127.0.0.1"},
+    }]
     for proto, spec in PROTOCOLS.items():
-        clients = []
-        for acct in state.get("xray", []):
-            if acct["protocol"] != proto or is_expired(acct):
-                continue
-            if proto == "trojan":
-                clients.append({"password": acct["secret"], "email": acct["name"]})
-            elif proto == "vmess":
-                clients.append({"id": acct["secret"], "alterId": 0, "email": acct["name"]})
-            else:
-                clients.append({"id": acct["secret"], "email": acct["name"]})
-        settings = {"clients": clients}
-        if proto == "vless":
-            settings["decryption"] = "none"
-        inbounds.append({
-            "tag": proto,
-            "listen": "127.0.0.1",
-            "port": spec["port"],
-            "protocol": proto,
-            "settings": settings,
-            "streamSettings": {
-                "network": "ws",
-                "security": "none",
-                "wsSettings": {"path": spec["path"]},
-            },
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
-        })
+        clients = _clients(state, proto)
+        if proto == "shadowsocks" and not clients:
+            # The one protocol that cannot be rendered empty: Xray demands
+            # a password, so an "empty" Shadowsocks inbound would in fact
+            # be a live account nobody owns or meters. Leave both SS
+            # inbounds out until an account is active again, rather than
+            # inventing a secret. VMess/VLESS/Trojan render fine with an
+            # empty client list and are always present.
+            continue
+        # HAProxy sends PROXY protocol v2, so the WS inbounds must expect
+        # it; that is also what gives the access log and the online-IP API
+        # the real client address instead of 127.0.0.1.
+        inbounds.append(_inbound(
+            f"{proto}-ws", "127.0.0.1", spec["ws_port"], proto,
+            _settings(proto, clients),
+            {"network": "ws", "security": "none",
+             "wsSettings": {"path": spec["path"],
+                            "acceptProxyProtocol": True}}))
+        if spec["grpc_port"]:
+            # nginx terminates TLS and grpc_passes here; no PROXY protocol
+            # on this leg.
+            inbounds.append(_inbound(
+                f"{proto}-grpc", "127.0.0.1", spec["grpc_port"], proto,
+                _settings(proto, clients),
+                {"network": "grpc", "security": "none",
+                 "grpcSettings": {"serviceName": spec["grpc_service"]}}))
+        if proto == "shadowsocks":
+            inbounds.append(_inbound(
+                "shadowsocks-direct", None, 8388, proto,
+                _settings(proto, clients, network="tcp,udp")))
     return {
-        "log": {"loglevel": "warning"},
+        "log": {"access": ACCESS_LOG, "loglevel": "warning"},
+        "api": {"tag": "api", "services": ["StatsService"]},
+        "stats": {},
+        "policy": {
+            "levels": {"0": {"statsUserUplink": True,
+                             "statsUserDownlink": True,
+                             "statsUserOnline": True}},
+            "system": {"statsInboundUplink": True,
+                       "statsInboundDownlink": True,
+                       "statsOutboundUplink": True,
+                       "statsOutboundDownlink": True},
+        },
         "inbounds": inbounds,
         "outbounds": [
             {"protocol": "freedom", "tag": "direct"},
             {"protocol": "blackhole", "tag": "blocked"},
         ],
         "routing": {"rules": [
-            {"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"},
+            {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+            {"type": "field", "ip": ["geoip:private"],
+             "outboundTag": "blocked"},
         ]},
     }
 
 
-def render_xray(state, restart=True):
-    config = xray_config(state)
-    directory = os.path.dirname(XRAY_CONFIG)
+def _ensure_log_dir():
+    directory = os.path.dirname(ACCESS_LOG)
+    if not directory:
+        return
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".json", text=True)
+    # The official Xray unit runs as nobody, which cannot write into a
+    # root-owned 0755 directory and would fail to start on the access log.
+    # Only fix ownership when the directory is still root's, so an
+    # installer that chose a dedicated user is left alone.
+    if not TEST_MODE and os.stat(directory).st_uid == 0:
+        try:
+            nobody = pwd.getpwnam("nobody")
+            os.chown(directory, nobody.pw_uid, nobody.pw_gid)
+        except (KeyError, OSError):
+            pass
+
+
+def render_xray(state, restart=True):
+    _ensure_log_dir()
+    config = xray_config(state)
+    directory = os.path.dirname(XRAY_CONFIG) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config-",
+                               suffix=".json", text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(config, fh, indent=2)
@@ -126,10 +424,13 @@ def render_xray(state, restart=True):
         # Never swap in a config the binary itself rejects.
         if os.access(XRAY_BIN, os.X_OK):
             result = subprocess.run([XRAY_BIN, "run", "-test", "-config", tmp],
-                                    capture_output=True, text=True)
+                                    capture_output=True, text=True, timeout=30)
             if result.returncode != 0:
                 die("xray rejected the rendered config, keeping the old one:\n"
                     + (result.stdout + result.stderr).strip())
+        # 0644, as in v1: the official unit runs as nobody and must be able
+        # to read it. The accounts in it are the reason the box should have
+        # no other local users.
         os.chmod(tmp, 0o644)
         os.replace(tmp, XRAY_CONFIG)
     except BaseException:
@@ -137,225 +438,2351 @@ def render_xray(state, restart=True):
             os.unlink(tmp)
         raise
     if restart:
-        subprocess.run(["systemctl", "restart", "xray"], check=True)
+        system_run(["systemctl", "restart", "xray"])
 
 
-def link_for(state, acct):
-    domain = state["domain"]
-    proto, name, secret = acct["protocol"], acct["name"], acct["secret"]
-    path = PROTOCOLS[proto]["path"]
-    if proto == "vmess":
-        payload = {
-            "v": "2", "ps": name, "add": domain, "port": "443", "id": secret,
-            "aid": "0", "scy": "auto", "net": "ws", "type": "none",
-            "host": domain, "path": path, "tls": "tls", "sni": domain,
-        }
-        return "vmess://" + base64.b64encode(
-            json.dumps(payload).encode()).decode()
-    query = {"security": "tls", "type": "ws", "host": domain,
-             "path": path, "sni": domain}
-    if proto == "vless":
-        query = {"encryption": "none", **query}
-    return (f"{proto}://{urllib.parse.quote(secret, safe='')}@{domain}:443?"
-            f"{urllib.parse.urlencode(query)}#{urllib.parse.quote(name)}")
+
+# --------------------------------------------------------------------------
+# Client links
+# --------------------------------------------------------------------------
+
+def _vmess_link(domain, acct, port, net, tls, path):
+    payload = {"v": "2", "ps": acct["name"], "add": domain, "port": str(port),
+               "id": acct["secret"], "aid": "0", "scy": "auto", "net": net,
+               "type": "none", "host": domain, "path": path,
+               "tls": "tls" if tls else "", "sni": domain if tls else ""}
+    return "vmess://" + base64.b64encode(
+        json.dumps(payload).encode()).decode()
+
+
+def _uri(scheme, secret, domain, port, query, name):
+    return (f"{scheme}://{urllib.parse.quote(secret, safe='')}@{domain}:{port}"
+            f"?{urllib.parse.urlencode(query)}"
+            f"#{urllib.parse.quote(name, safe='')}")
+
+
+def _ss_userinfo(secret):
+    raw = f"{SS_METHOD}:{secret}".encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def links_for(state, acct):
+    """[(label, link)] for every transport this account can actually use."""
+    domain, proto, name = state["domain"], acct["protocol"], acct["name"]
+    spec = PROTOCOLS[proto]
+    links = []
+    if proto == "shadowsocks":
+        userinfo = _ss_userinfo(acct["secret"])
+        for label, port, security in (("WS TLS 443", 443, "tls"),
+                                      ("WS 80", 80, "none")):
+            query = {"type": "ws", "security": security, "host": domain,
+                     "path": spec["path"]}
+            if security == "tls":
+                query["sni"] = domain
+            links.append((label, f"ss://{userinfo}@{domain}:{port}?"
+                                 f"{urllib.parse.urlencode(query)}"
+                                 f"#{urllib.parse.quote(name, safe='')}"))
+        links.append(("direct 8388 TCP/UDP",
+                      f"ss://{userinfo}@{domain}:8388"
+                      f"#{urllib.parse.quote(name, safe='')}"))
+        return links
+    for label, port, tls in (("WS TLS 443", 443, True), ("WS 80", 80, False)):
+        if proto == "vmess":
+            links.append((label, _vmess_link(domain, acct, port, "ws", tls,
+                                             spec["path"])))
+            continue
+        query = {"type": "ws", "security": "tls" if tls else "none",
+                 "host": domain, "path": spec["path"]}
+        if proto == "vless":
+            query = {"encryption": "none", **query}
+        if tls:
+            query["sni"] = domain
+        links.append((label, _uri(proto, acct["secret"], domain, port,
+                                  query, name)))
+    if spec["grpc_service"]:
+        if proto == "vmess":
+            # VMess share JSON has no serviceName field; clients read the
+            # gRPC service name out of "path".
+            links.append(("gRPC TLS 2053",
+                          _vmess_link(domain, acct, 2053, "grpc", True,
+                                      spec["grpc_service"])))
+        else:
+            query = {"type": "grpc", "security": "tls", "sni": domain,
+                     "serviceName": spec["grpc_service"], "alpn": "h2"}
+            if proto == "vless":
+                query = {"encryption": "none", **query}
+            links.append(("gRPC TLS 2053",
+                          _uri(proto, acct["secret"], domain, 2053, query,
+                               name)))
+    return links
+
+
+def download_url(state):
+    try:
+        with open(DOWNLOAD_TOKEN_PATH, encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except OSError:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", token or ""):
+        return None
+    return f"https://{state['domain']}/clients-{token}/"
+
+
+def account_line(kind, acct):
+    bits = [f"{kind:<12} {acct['name']}  expires {acct['expiry']}"]
+    if acct.get("quota_bytes"):
+        bits.append(f"used {format_bytes(acct['used_bytes'])} of "
+                    f"{format_bytes(acct['quota_bytes'])}")
+    elif acct.get("used_bytes"):
+        bits.append(f"used {format_bytes(acct['used_bytes'])}")
+    if acct.get("ip_limit"):
+        bits.append(f"limit {acct['ip_limit']} IP/session(s)")
+    if is_expired(acct):
+        bits.append("EXPIRED")
+    if acct.get("disabled"):
+        bits.append(f"DISABLED ({acct.get('disabled_reason') or 'no reason'})")
+    return "  ".join(bits)
 
 
 def show_xray(state, acct):
-    print(f"{acct['protocol']}  {acct['name']}  expires {acct['expiry']}")
-    print(f"  {link_for(state, acct)}")
+    print(account_line(acct["protocol"], acct))
+    print(f"  host {state['domain']}  "
+          f"{'uuid' if acct['protocol'] in ('vmess', 'vless') else 'password'} "
+          f"{acct['secret']}")
+    if acct["protocol"] == "shadowsocks":
+        print(f"  method {SS_METHOD}  (WS links need a client that speaks "
+              f"Shadowsocks over WebSocket; the 8388 link is plain SIP002)")
+    for label, link in links_for(state, acct):
+        print(f"  {label}:\n    {link}")
+    if acct["protocol"] != "shadowsocks":
+        print("  WS also answers on TLS 8443/2096/2087 and HTTP 8080/8880; "
+              "change only the port in the link")
 
 
-def add_xray(state, proto, name, days):
-    if proto not in PROTOCOLS:
-        die(f"protocol must be one of: {', '.join(PROTOCOLS)}")
-    if not NAME_RE.match(name):
-        die("name must be lowercase letters, digits, - or _ (2-31 chars)")
-    if any(a["protocol"] == proto and a["name"] == name for a in state["xray"]):
+def show_ssh(state, acct, password=None):
+    domain = state["domain"]
+    print(account_line("ssh", acct))
+    print(f"  host {domain}  user {acct['name']}"
+          + (f"  password {password}" if password else
+             "  (password is not stored; it was shown once at creation)"))
+    print("  OpenSSH 22/2222/2223, Dropbear 109/143, SSH over SSL "
+          "(stunnel) 445/777")
+    print(f"  SSH-WS TLS 443/8443/2096/2087 path /ssh-ws, "
+          f"plain 80/8080/8880 path /ssh-ws, Host {domain}")
+    print("  OpenVPN TCP/UDP 1194 (same username/password), "
+          "OpenVPN-WS path /ovpn-ws")
+    print("  badvpn-udpgw 127.0.0.1:7100/7200/7300 (through the tunnel)")
+    print("  SOCKS5 (dante) 1080, same username/password")
+    url = download_url(state)
+    if url:
+        print(f"  client files: {url}")
+
+
+def show_account(state, kind, name):
+    kind = normalize_kind(kind)
+    acct = find_account(state, kind, name)
+    show_ssh(state, acct) if kind == "ssh" else show_xray(state, acct)
+
+
+def list_accounts(state, brief=False):
+    print(f"domain: {state['domain']}")
+    if not state["ssh"] and not state["xray"]:
+        print("no accounts yet")
+        return
+    for acct in state["ssh"]:
+        print(account_line("ssh", acct)) if brief else show_ssh(state, acct)
+    for acct in state["xray"]:
+        if brief:
+            print(account_line(acct["protocol"], acct))
+        else:
+            show_xray(state, acct)
+
+
+# --------------------------------------------------------------------------
+# Account operations
+# --------------------------------------------------------------------------
+
+def add_xray(state, proto, name, days, quota_gb=0, ip_limit=0):
+    proto = normalize_kind(proto)
+    if proto == "ssh":
+        die("use add-ssh for SSH accounts")
+    check_name(name)
+    if find_account(state, proto, name, required=False):
         die(f"{proto} account {name!r} already exists")
-    acct = {
-        "protocol": proto,
-        "name": name,
-        "secret": secrets.token_urlsafe(18) if proto == "trojan" else str(uuid.uuid4()),
-        "expiry": expiry_date(days),
-    }
+    acct = {"protocol": proto, "name": name, "secret": new_secret(proto),
+            "expiry": expiry_date(days),
+            **new_account_fields(quota_gb, ip_limit)}
     state["xray"].append(acct)
     save_state(state)
     render_xray(state)
     show_xray(state, acct)
+    notify(state, f"new {proto} account {name}, expires {acct['expiry']}")
     return acct
 
 
-def add_ssh(state, name, days, password=None):
-    if not NAME_RE.match(name):
-        die("username must be lowercase letters, digits, - or _ (2-31 chars)")
-    try:
-        pwd.getpwnam(name)
-        die(f"system user {name!r} already exists")
-    except KeyError:
-        pass
+def add_ssh(state, name, days, password=None, ip_limit=0):
+    check_name(name)
+    if name == "root":
+        die("refusing to manage the root account")
+    if find_account(state, "ssh", name, required=False):
+        die(f"ssh account {name!r} already exists")
+    if not TEST_MODE:
+        try:
+            pwd.getpwnam(name)
+            die(f"system user {name!r} already exists")
+        except KeyError:
+            pass
     expiry = expiry_date(days)
     password = password or secrets.token_urlsafe(12)
-    subprocess.run(["useradd", "-M", "-N", "-s", "/bin/false",
-                    "-e", expiry, "-G", "vps-tunnel", name], check=True)
-    subprocess.run(["chpasswd"], input=f"{name}:{password}\n",
-                   text=True, check=True)
-    state["ssh"] = [a for a in state["ssh"] if a["name"] != name]
-    state["ssh"].append({"name": name, "expiry": expiry})
+    system_run(["useradd", "-M", "-N", "-s", "/bin/false", "-e", expiry,
+                "-G", "vps-tunnel", name])
+    system_run(["chpasswd"], input=f"{name}:{password}\n", text=True)
+    acct = {"name": name, "expiry": expiry,
+            **new_account_fields(0, ip_limit)}
+    state["ssh"].append(acct)
     save_state(state)
-    domain = state["domain"]
-    print(f"ssh  {name}  expires {expiry}")
-    print(f"  host {domain}  user {name}  password {password}")
-    print("  OpenSSH 22/2222/2223, Dropbear 109/143, SSH-WS 443 path /ssh-ws,")
-    print("  OpenVPN TCP/UDP 1194 (same username/password)")
+    show_ssh(state, acct, password)
+    notify(state, f"new ssh account {name}, expires {expiry}")
+    return acct
+
+
+def trial(state, kind, days=1, quota_gb=0, ip_limit=0):
+    kind = normalize_kind(kind)
+    for _ in range(50):
+        name = "trial-" + secrets.token_hex(3)
+        if not find_account(state, kind, name, required=False):
+            break
+    else:
+        die("could not find a free trial name")
+    if kind == "ssh":
+        if quota_gb:
+            die("SSH accounts have no byte quota; use --ip-limit instead")
+        return add_ssh(state, name, days, ip_limit=ip_limit)
+    return add_xray(state, kind, name, days, quota_gb, ip_limit)
 
 
 def delete(state, kind, name):
+    kind = normalize_kind(kind)
+    acct = find_account(state, kind, name)  # state-only: never guess a user
     if kind == "ssh":
-        if not any(a["name"] == name for a in state["ssh"]):
-            die(f"no ssh account {name!r} in state (refusing to touch other system users)")
-        subprocess.run(["userdel", name], check=False)
-        state["ssh"] = [a for a in state["ssh"] if a["name"] != name]
+        system_run(["userdel", name], check=False)
+        state["ssh"].remove(acct)
         save_state(state)
-    elif kind in PROTOCOLS:
-        before = len(state["xray"])
-        state["xray"] = [a for a in state["xray"]
-                         if not (a["protocol"] == kind and a["name"] == name)]
-        if len(state["xray"]) == before:
-            die(f"no {kind} account {name!r}")
+    else:
+        state["xray"].remove(acct)
         save_state(state)
         render_xray(state)
-    else:
-        die("kind must be ssh, vmess, vless or trojan")
     print(f"deleted {kind} {name}")
+
+
+def renew(state, kind, name, days, reset_usage=False):
+    kind = normalize_kind(kind)
+    acct = find_account(state, kind, name)
+    # Renewing early keeps the days already paid for; renewing late starts
+    # from today rather than from a date in the past.
+    start = max(datetime.date.today(),
+                datetime.date.fromisoformat(acct["expiry"]))
+    acct["expiry"] = expiry_date(days, start=start)
+    acct["disabled"] = False
+    acct["disabled_reason"] = ""
+    if reset_usage:
+        acct["used_bytes"] = 0
+        # last_counter is deliberately kept: it is the Xray counter value
+        # already accounted for, so the next delta starts from there.
+    if kind == "ssh":
+        system_run(["usermod", "-e", acct["expiry"], name], check=False)
+        save_state(state)
+        show_ssh(state, acct)
+    else:
+        save_state(state)
+        render_xray(state)
+        show_xray(state, acct)
+    return acct
+
+
+def set_limits(state, kind, name, quota_gb=None, ip_limit=None):
+    kind = normalize_kind(kind)
+    if quota_gb is None and ip_limit is None:
+        die("give --quota-gb and/or --ip-limit (0 means unlimited)")
+    acct = find_account(state, kind, name)
+    if quota_gb is not None:
+        if kind == "ssh":
+            die("SSH/OpenVPN traffic is not metered per user here, so a byte "
+                "quota would be a lie; set --ip-limit (sessions) instead")
+        acct["quota_bytes"] = gb_to_bytes(quota_gb)
+    if ip_limit is not None:
+        acct["ip_limit"] = check_limit(ip_limit)
+    save_state(state)
+    print(account_line(kind, acct))
+    print("limits apply at the next enforce run (within a minute)")
+    return acct
+
+
+def unlock(state, kind, name, reset_usage=False):
+    kind = normalize_kind(kind)
+    acct = find_account(state, kind, name)
+    acct["disabled"] = False
+    acct["disabled_reason"] = ""
+    if reset_usage:
+        acct["used_bytes"] = 0
+    save_state(state)
+    if kind == "ssh":
+        system_run(["usermod", "-U", name], check=False)
+    else:
+        render_xray(state)
+    print(account_line(kind, acct))
+    if (kind != "ssh" and acct.get("quota_bytes")
+            and acct["used_bytes"] >= acct["quota_bytes"]):
+        print("warning: still over quota, so enforce will disable it again; "
+              "use unlock --reset-usage or raise the quota")
+    return acct
 
 
 def prune(state):
     changed = False
-    kept = []
-    for acct in state["xray"]:
+    removed = []
+    for acct in list(state["xray"]):
         if is_expired(acct):
             print(f"expired, removing {acct['protocol']} {acct['name']}")
+            state["xray"].remove(acct)
+            removed.append(f"{acct['protocol']} {acct['name']}")
             changed = True
-        else:
-            kept.append(acct)
-    state["xray"] = kept
     for acct in list(state["ssh"]):
         if is_expired(acct):
             print(f"expired, removing ssh {acct['name']}")
-            subprocess.run(["userdel", acct["name"]], check=False)
+            system_run(["userdel", acct["name"]], check=False)
             state["ssh"].remove(acct)
+            removed.append(f"ssh {acct['name']}")
             changed = True
     if changed:
         save_state(state)
         render_xray(state)
+        notify(state, "expired and removed: " + ", ".join(removed))
     else:
         print("nothing expired")
+    return changed
 
 
-def list_accounts(state):
-    print(f"domain: {state['domain']}")
-    if not state["ssh"] and not state["xray"]:
-        print("no accounts yet")
+# --------------------------------------------------------------------------
+# Usage accounting, IP limits and who is online
+# --------------------------------------------------------------------------
+
+def _xray_api(*args):
+    """stdout of an `xray api ...` call, or '' if the API is not answering.
+
+    Enforce runs every minute; a restarting Xray, a missing counter or an
+    older binary without a subcommand must degrade to "no data", never to
+    a traceback or, worse, to disabling everybody.
+    """
+    if not os.access(XRAY_BIN, os.X_OK):
+        return ""
+    try:
+        result = subprocess.run([XRAY_BIN, "api", *args], capture_output=True,
+                                text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def parse_stats_output(text):
+    """{email label: uplink+downlink bytes} from `xray api statsquery`.
+
+    Normal output is JSON, {"stat": [{"name": "user>>>vless-alice>>>"
+    "traffic>>>uplink", "value": 123}, ...]}, with the value sometimes a
+    string and sometimes absent for a zero counter. Anything unparsable
+    (an error message, a truncated read) yields {} rather than a guess.
+    """
+    totals = {}
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        return totals
+    entries = payload.get("stat") or payload.get("stats") or []
+    if isinstance(entries, dict):
+        entries = [{"name": k, "value": v} for k, v in entries.items()]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        parts = str(entry.get("name", "")).split(">>>")
+        if len(parts) != 4 or parts[0] != "user" or parts[2] != "traffic":
+            continue
+        if parts[3] not in ("uplink", "downlink"):
+            continue
+        try:
+            value = int(entry.get("value") or 0)
+        except (ValueError, TypeError):
+            continue
+        totals[parts[1]] = totals.get(parts[1], 0) + max(value, 0)
+    return totals
+
+
+def query_user_counters():
+    return parse_stats_output(_xray_api(
+        "statsquery", f"--server={XRAY_API}", "-pattern", "user>>>"))
+
+
+def apply_counter(acct, counter):
+    """Fold one cumulative Xray counter reading into used_bytes.
+
+    Xray counters live in memory and reset to zero on every restart, which
+    happens on every account change, so used_bytes is built from deltas:
+    a reading at or above the last one adds the difference, a reading
+    below it means the counter restarted and the whole reading is new
+    traffic. The one case no delta scheme can see is a restart followed by
+    more traffic than the old counter had reached, all inside a single
+    enforce interval; running enforce every minute keeps that window
+    small, and a user who is absent from the stats (restarted, no traffic
+    yet) keeps their last_counter so their next reading is judged against
+    the right number.
+    """
+    counter = max(int(counter), 0)
+    last = int(acct.get("last_counter") or 0)
+    delta = counter - last if counter >= last else counter
+    acct["used_bytes"] = int(acct.get("used_bytes") or 0) + delta
+    acct["last_counter"] = counter
+    return delta
+
+
+def extract_ips(text):
+    """Every real client IP in a blob of API output, whatever its shape.
+
+    `statsonlineiplist` output has changed across Xray releases (a JSON
+    map of IP to last-seen time, a list, plain lines), so instead of
+    trusting one schema, tokenise and keep what ipaddress accepts.
+    Loopback and unspecified addresses are the proxies, not clients.
+    """
+    ips = set()
+    for token in re.split(r"[^0-9A-Fa-f:.]+", text or ""):
+        token = token.strip(".:")
+        if not token or ("." not in token and ":" not in token):
+            continue
+        # 1.2.3.4:5678 and [2001:db8::1]:443 both arrive with a port.
+        candidates = [token]
+        if token.count(":") == 1:
+            candidates.append(token.rsplit(":", 1)[0])
+        if token.count(":") > 2 and "." not in token:
+            candidates.append(token.rsplit(":", 1)[0])
+        for candidate in candidates:
+            try:
+                addr = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if not (addr.is_loopback or addr.is_unspecified):
+                ips.add(str(addr))
+            break
+    return ips
+
+
+ACCESS_TIME_RE = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
+ACCESS_EMAIL_RE = re.compile(r"email:\s*(\S+)")
+
+
+def parse_access_log(text, now=None, window_minutes=10):
+    """{email label: {source IPs}} seen in the last window of the log.
+
+    Xray access lines look like:
+      2026/12/11 06:00:00.123456 from 203.0.113.7:51234 accepted
+      tcp:example.com:443 [vless-ws -> direct] email: vless-alice
+    Only the address after "from" is the client; the destination later in
+    the line is often an IP too and must not be counted against a limit.
+    Lines with no parsable timestamp are kept (a log format change should
+    not silently switch IP limits off), lines outside the window are not.
+    """
+    now = now or datetime.datetime.now()
+    cutoff = now - datetime.timedelta(minutes=window_minutes)
+    seen = {}
+    for line in (text or "").splitlines():
+        email = ACCESS_EMAIL_RE.search(line)
+        source = re.search(r"\bfrom\s+(?:tcp:|udp:)?(\S+)", line)
+        if not email or not source:
+            continue
+        stamp = ACCESS_TIME_RE.match(line)
+        if stamp:
+            try:
+                when = datetime.datetime.strptime(stamp.group(1),
+                                                  "%Y/%m/%d %H:%M:%S")
+            except ValueError:
+                when = None
+            if when is not None and when < cutoff:
+                continue
+        ips = extract_ips(source.group(1).strip("[]"))
+        if ips:
+            seen.setdefault(email.group(1), set()).update(ips)
+    return seen
+
+
+def read_access_log_tail(max_bytes=2 * 1024 * 1024):
+    try:
+        with open(ACCESS_LOG, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - max_bytes))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def online_ips(acct, log_seen=None):
+    """Distinct client IPs for one account: API first, access log second."""
+    label = email_label(acct)
+    ips = extract_ips(_xray_api("statsonlineiplist", f"--server={XRAY_API}",
+                                "-email", label))
+    if ips:
+        return ips
+    if log_seen is None:
+        log_seen = parse_access_log(read_access_log_tail())
+    return set(log_seen.get(label, ()))
+
+
+def ssh_sessions(proc_root="/proc"):
+    """{username: [(pid, start_ticks, comm)]} for tunnel session processes.
+
+    A session is a process owned by the tunnel user itself running sshd or
+    dropbear: OpenSSH's per-connection child drops to the user after auth
+    (the root-owned [priv] monitor is a different process and is not
+    counted), and so does Dropbear's. Tunnel users have /bin/false, so
+    there is no shell to count instead.
+    """
+    sessions = {}
+    try:
+        pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+    except OSError:
+        return sessions
+    for pid in pids:
+        try:
+            with open(f"{proc_root}/{pid}/comm", encoding="utf-8") as fh:
+                comm = fh.read().strip()
+            if comm not in ("sshd", "dropbear"):
+                continue
+            uid = None
+            with open(f"{proc_root}/{pid}/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("Uid:"):
+                        uid = int(line.split()[1])
+                        break
+            with open(f"{proc_root}/{pid}/stat", encoding="utf-8") as fh:
+                # Field 22 is the start time; comm in field 2 may contain
+                # spaces, so count from the closing parenthesis.
+                stat = fh.read()
+                start = int(stat[stat.rindex(")") + 2:].split()[19])
+        except (OSError, ValueError, IndexError):
+            continue
+        if uid is None or uid < 1000:
+            continue  # root monitors and system users are never sessions
+        try:
+            name = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            continue
+        sessions.setdefault(name, []).append((int(pid), start, comm))
+    return sessions
+
+
+def _terminate(pid):
+    if TEST_MODE or pid <= 1:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def enforce_ssh(state, sessions=None):
+    """Hold SSH accounts to their session limit.
+
+    Choice, made openly: when an account is over its limit the newest
+    sessions are terminated and the oldest ones keep working, so a shared
+    password kicks the latecomer rather than the person who was already
+    connected. Expired or disabled accounts lose every session. Only
+    processes owned by a user in our own state are ever signalled.
+    """
+    sessions = ssh_sessions() if sessions is None else sessions
+    actions = []
     for acct in state["ssh"]:
-        mark = " EXPIRED" if is_expired(acct) else ""
-        print(f"ssh     {acct['name']}  expires {acct['expiry']}{mark}")
+        mine = sorted(sessions.get(acct["name"], ()), key=lambda s: s[1])
+        if not mine:
+            continue
+        if not is_active(acct):
+            excess, why = mine, "expired or disabled"
+        elif acct.get("ip_limit") and len(mine) > acct["ip_limit"]:
+            excess = mine[acct["ip_limit"]:]
+            why = f"{len(mine)} sessions over a limit of {acct['ip_limit']}"
+        else:
+            continue
+        for pid, _start, comm in excess:
+            _terminate(pid)
+            actions.append(f"ssh {acct['name']}: terminated {comm} pid {pid} "
+                           f"({why})")
+    return actions
+
+
+def enforce(state, counters=None, log_seen=None, sessions=None,
+            check_ips=True, quiet=False):
+    """Account for traffic, then disable whoever is over a limit.
+
+    Returns the list of actions taken. State is saved when usage moved;
+    the Xray config is re-rendered (and Xray restarted) only when the set
+    of active accounts actually changed, so a minutely timer does not
+    bounce every connection once a minute.
+    """
+    if counters is None:
+        counters = query_user_counters()
+    actions, usage_changed, config_changed = [], False, False
     for acct in state["xray"]:
-        show_xray(state, acct)
+        label = email_label(acct)
+        if label in counters and apply_counter(acct, counters[label]):
+            usage_changed = True
+        elif label in counters:
+            usage_changed = True  # last_counter may still have moved
+    if check_ips and log_seen is None and any(
+            a.get("ip_limit") and is_active(a) for a in state["xray"]):
+        log_seen = parse_access_log(read_access_log_tail())
+    for acct in state["xray"]:
+        if acct.get("disabled"):
+            continue
+        reason = None
+        if is_expired(acct):
+            reason = f"expired {acct['expiry']}"
+        elif acct.get("quota_bytes") and acct["used_bytes"] >= acct["quota_bytes"]:
+            reason = (f"quota used: {format_bytes(acct['used_bytes'])} of "
+                      f"{format_bytes(acct['quota_bytes'])}")
+        elif check_ips and acct.get("ip_limit"):
+            ips = online_ips(acct, log_seen if log_seen is not None else {})
+            if len(ips) > acct["ip_limit"]:
+                reason = (f"IP limit: {len(ips)} addresses "
+                          f"({', '.join(sorted(ips))}) over a limit of "
+                          f"{acct['ip_limit']}")
+        if reason:
+            acct["disabled"] = True
+            acct["disabled_reason"] = reason
+            config_changed = True
+            actions.append(f"disabled {acct['protocol']} {acct['name']}: "
+                           f"{reason}")
+    actions += enforce_ssh(state, sessions)
+    ensure_speed_limit(state)
+    if usage_changed or config_changed:
+        save_state(state)
+    if config_changed:
+        render_xray(state)
+    if not quiet:
+        print("\n".join(actions) if actions else "nothing to enforce")
+    return actions
+
+
+def openvpn_clients():
+    """[(log, username, real address)] from the OpenVPN status files."""
+    clients = []
+    for path in OPENVPN_STATUS_LOGS:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        in_clients = False
+        for line in lines:
+            if line.startswith("CLIENT_LIST,"):
+                # --status-version 2/3
+                fields = line.split(",")
+                if len(fields) > 2:
+                    clients.append((os.path.basename(path), fields[1],
+                                    fields[2]))
+                continue
+            if line.startswith("Common Name,Real Address"):
+                in_clients = True
+                continue
+            if line.startswith(("ROUTING TABLE", "GLOBAL STATS", "END")):
+                in_clients = False
+            elif in_clients and "," in line:
+                fields = line.split(",")
+                clients.append((os.path.basename(path), fields[0],
+                                fields[1] if len(fields) > 1 else ""))
+    return clients
+
+
+def online(state, kind=None):
+    log_seen = parse_access_log(read_access_log_tail())
+    found = False
+    for acct in state["xray"]:
+        if not is_active(acct) or (kind and acct["protocol"] != kind):
+            continue
+        ips = online_ips(acct, log_seen)
+        if ips:
+            found = True
+            print(f"{acct['protocol']:<12} {acct['name']}  "
+                  f"{len(ips)} IP(s): {', '.join(sorted(ips))}")
+    sessions = ssh_sessions() if kind in (None, "ssh") else {}
+    for acct in state["ssh"] if kind in (None, "ssh") else ():
+        mine = sessions.get(acct["name"], ())
+        if mine:
+            found = True
+            kinds = ", ".join(sorted({c for _p, _s, c in mine}))
+            print(f"{'ssh':<12} {acct['name']}  {len(mine)} session(s) "
+                  f"({kinds})")
+    for log, name, address in (openvpn_clients()
+                               if kind in (None, "ssh") else ()):
+        found = True
+        print(f"{'openvpn':<12} {name}  {address}  ({log})")
+    if not found:
+        print("nobody online (Xray IPs come from the stats API, falling "
+              "back to the last 10 minutes of the access log)")
+
+
+# --------------------------------------------------------------------------
+# Services and system information
+# --------------------------------------------------------------------------
+
+def unit_exists(name):
+    if TEST_MODE or not shutil.which("systemctl"):
+        return False
+    result = subprocess.run(["systemctl", "show", "-p", "LoadState",
+                             "--value", name], capture_output=True,
+                            text=True, timeout=10)
+    return result.stdout.strip() not in ("", "not-found")
 
 
 def service_status():
-    for svc in SERVICES:
+    if TEST_MODE:
+        print("service status is not available in test mode")
+        return
+    for svc in SERVICES + [s for s in OPTIONAL_SERVICES if unit_exists(s)]:
         result = subprocess.run(["systemctl", "is-active", svc],
                                 capture_output=True, text=True)
-        print(f"{svc:28} {result.stdout.strip() or 'unknown'}")
+        print(f"{svc:36} {result.stdout.strip() or 'unknown'}")
+
+
+def restart_services():
+    units = []
+    for svc in SERVICES + OPTIONAL_SERVICES:
+        if svc.endswith(".timer") or svc == "vps-autoscript-telegram":
+            continue  # restarting the stack must not kill the bot asking
+        if unit_exists(svc):
+            units.append(svc)
+        elif svc in SERVICES and not TEST_MODE:
+            print(f"skipping {svc}: unit not found")
+    if TEST_MODE:
+        print("restart skipped in test mode")
+        return
+    if not units:
+        die("no vps-autoscript units found; is this the installed server?")
+    system_run(["systemctl", "restart", *units])
+    print("restarted: " + ", ".join(units))
+
+
+def listening_ports(proc_root="/proc"):
+    """{'tcp': {ports}, 'udp': {ports}} from /proc, no ss required."""
+    found = {"tcp": set(), "udp": set()}
+    for proto in ("tcp", "udp"):
+        for suffix in ("", "6"):
+            try:
+                with open(f"{proc_root}/net/{proto}{suffix}",
+                          encoding="utf-8") as fh:
+                    rows = fh.read().splitlines()[1:]
+            except OSError:
+                continue
+            for row in rows:
+                fields = row.split()
+                if len(fields) < 4:
+                    continue
+                if proto == "tcp" and fields[3] != "0A":  # LISTEN only
+                    continue
+                try:
+                    found[proto].add(int(fields[1].rsplit(":", 1)[1], 16))
+                except (ValueError, IndexError):
+                    continue
+    return found
+
+
+def system_info(state):
+    os_release = {}
+    try:
+        with open("/etc/os-release", encoding="utf-8") as fh:
+            for line in fh:
+                if "=" in line:
+                    key, value = line.rstrip("\n").split("=", 1)
+                    os_release[key] = value.strip('"')
+    except OSError:
+        pass
+    meminfo = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                meminfo[key] = int(rest.split()[0]) * 1024 if rest.split() else 0
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open("/proc/uptime", encoding="utf-8") as fh:
+            uptime = datetime.timedelta(seconds=int(float(fh.read().split()[0])))
+    except (OSError, ValueError, IndexError):
+        uptime = "unknown"
+    disk = shutil.disk_usage("/")
+    print(f"domain:  {state['domain']}")
+    print(f"OS:      {os_release.get('PRETTY_NAME', 'unknown')}  "
+          f"kernel {os.uname().release}  {os.uname().machine}")
+    if meminfo:
+        print(f"RAM:     {format_bytes(meminfo.get('MemTotal', 0))} total, "
+              f"{format_bytes(meminfo.get('MemAvailable', 0))} available, "
+              f"swap {format_bytes(meminfo.get('SwapTotal', 0))}")
+    print(f"disk /:  {format_bytes(disk.used)} used of "
+          f"{format_bytes(disk.total)} ({format_bytes(disk.free)} free)")
+    print(f"uptime:  {uptime}   load {', '.join(f'{n:.2f}' for n in os.getloadavg())}")
+    print(f"accounts: {len(state['ssh'])} ssh, {len(state['xray'])} xray "
+          f"({sum(1 for a in state['xray'] if a.get('disabled'))} disabled)")
+    ports = listening_ports()
+    missing = [p for p in EXPECTED_TCP_PORTS if p not in ports["tcp"]]
+    print("TCP listening: " + (", ".join(str(p) for p in EXPECTED_TCP_PORTS
+                                         if p in ports["tcp"]) or "none"))
+    if missing:
+        print("TCP expected but NOT listening: "
+              + ", ".join(str(p) for p in missing))
+    print("UDP listening (ours): "
+          + (", ".join(str(p) for p in (1194, 8388, 7100, 7200, 7300)
+                       if p in ports["udp"]) or "none"))
+    if shutil.which("vnstat") and not TEST_MODE:
+        try:
+            result = subprocess.run(["vnstat", "--short"], capture_output=True,
+                                    text=True, timeout=15)
+            if result.stdout.strip():
+                print("\nvnstat:\n" + result.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+# --------------------------------------------------------------------------
+# Certificates and domain changes
+# --------------------------------------------------------------------------
+
+def _bundle_tls(domain):
+    """Copy a certbot lineage to the stable paths HAProxy/nginx read."""
+    live = f"/etc/letsencrypt/live/{domain}"
+    cert, key = f"{live}/fullchain.pem", f"{live}/privkey.pem"
+    for path in (cert, key):
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            die(f"certificate file {path} is missing or empty; "
+                f"leaving the current TLS files alone")
+    with open(cert, encoding="utf-8") as fh:
+        cert_text = fh.read()
+    with open(key, encoding="utf-8") as fh:
+        key_text = fh.read()
+    atomic_write(f"{TLS_DIR}/fullchain.pem", cert_text, 0o644)
+    atomic_write(f"{TLS_DIR}/privkey.pem", key_text, 0o600)
+    # HAProxy wants certificate and key in one file, in that order.
+    atomic_write(f"{TLS_DIR}/haproxy.pem",
+                 cert_text.rstrip("\n") + "\n" + key_text, 0o600)
+
+
+def refresh_tls(domain):
+    """Installer's refresh script when it exists, our own bundle otherwise.
+
+    The script is handed the domain both ways it might want it (argument
+    and $DOMAIN, with the state file already updated). If it fails or
+    leaves the stable files missing, bundle here rather than reload a
+    proxy onto a half-written certificate.
+    """
+    if TEST_MODE:
+        return
+    if os.access(TLS_REFRESH, os.X_OK):
+        env = {**os.environ, "DOMAIN": domain}
+        result = subprocess.run([TLS_REFRESH, domain], env=env)
+        stable = [f"{TLS_DIR}/{n}" for n in
+                  ("fullchain.pem", "privkey.pem", "haproxy.pem")]
+        if result.returncode == 0 and all(
+                os.path.isfile(p) and os.path.getsize(p) for p in stable):
+            return
+        print(f"{TLS_REFRESH} did not produce a usable bundle; "
+              f"bundling the certbot files directly")
+    _bundle_tls(domain)
+
+
+def _reload_proxies():
+    for svc in ("haproxy", "nginx"):
+        if TEST_MODE or unit_exists(svc):
+            result = system_run(["systemctl", "reload", svc], check=False)
+            if result.returncode != 0:
+                system_run(["systemctl", "restart", svc])
+
+
+def cert_renew(state):
+    system_run(["certbot", "renew", "--non-interactive"])
+    refresh_tls(state["domain"])
+    _reload_proxies()
+    print(f"certificate for {state['domain']} checked/renewed, "
+          f"stable TLS bundle refreshed, proxies reloaded")
+
+
+def server_ipv4():
+    """Source IPv4 of the default route. A UDP connect sends no packets."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("1.1.1.1", 53))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _replace_domain_in_configs(old, new):
+    """Fix the domain where our own proxy configs spell it out.
+
+    Only known vps-autoscript config paths (plus HAProxy's, and then only
+    when it carries our marker), and only the exact old domain string.
+    """
+    candidates = ["/etc/nginx/sites-available/vps-autoscript",
+                  "/etc/nginx/conf.d/vps-autoscript.conf",
+                  "/etc/haproxy/haproxy.cfg",
+                  f"{ETC_DIR}/haproxy.cfg", f"{ETC_DIR}/nginx.conf"]
+    changed = []
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        if "vps-autoscript" not in text and "vps-autoscript" not in path:
+            continue
+        if old in text:
+            atomic_write(path, text.replace(old, new),
+                         os.stat(path).st_mode & 0o777)
+            changed.append(path)
+    return changed
+
+
+def _update_ovpn_remotes(new):
+    roots = [f"{ETC_DIR}/clients"]
+    try:
+        with open(DOWNLOAD_TOKEN_PATH, encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except OSError:
+        token = ""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", token or ""):
+        roots.append(f"{WEBROOT}/clients-{token}")
+    changed = []
+    for root in roots:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".ovpn"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            updated = re.sub(r"(?m)^remote\s+\S+(\s+\d+.*)$",
+                             rf"remote {new}\1", text)
+            if updated != text:
+                atomic_write(path, updated, os.stat(path).st_mode & 0o777)
+                changed.append(path)
+    return changed
+
+
+def change_domain(state, new, skip_dns_check=False, email=None):
+    if not DOMAIN_RE.match(new or ""):
+        die(f"that does not look like a domain: {new}")
+    old = state["domain"]
+    if new == old:
+        die(f"the domain is already {new}")
+    if not skip_dns_check and not TEST_MODE:
+        try:
+            records = sorted({info[4][0] for info in socket.getaddrinfo(
+                new, None, socket.AF_INET, socket.SOCK_STREAM)})
+        except OSError as exc:
+            die(f"DNS lookup for {new} failed ({exc}); fix the A record or "
+                f"use --skip-dns-check")
+        mine = server_ipv4()
+        if mine and mine not in records:
+            die(f"DNS A record for {new} is {', '.join(records) or 'none'}, "
+                f"not this server ({mine}). Fix DNS and let it propagate, "
+                f"or use --skip-dns-check if the server is behind NAT and "
+                f"you know better. TLS issuance will fail until DNS is right")
+    cmd = ["certbot", "certonly", "--webroot", "-w", WEBROOT, "-d", new,
+           "--cert-name", new, "--non-interactive", "--agree-tos",
+           "--key-type", "ecdsa", "--elliptic-curve", "secp384r1"]
+    cmd += ["--email", email] if email else ["--register-unsafely-without-email"]
+    system_run(cmd)
+    # Certificate in hand before anything is repointed: a failed issuance
+    # above leaves the old domain fully working.
+    state["domain"] = new
+    save_state(state)
+    refresh_tls(new)
+    for path in _replace_domain_in_configs(old, new):
+        print(f"updated domain in {path}")
+    for path in _update_ovpn_remotes(new):
+        print(f"updated OpenVPN remote in {path}")
+    if not TEST_MODE:
+        if shutil.which("nginx"):
+            subprocess.run(["nginx", "-t"], check=True)
+        if shutil.which("haproxy") and os.path.isfile("/etc/haproxy/haproxy.cfg"):
+            subprocess.run(["haproxy", "-c", "-f", "/etc/haproxy/haproxy.cfg"],
+                           check=True)
+    _reload_proxies()
+    render_xray(state)
+    print(f"domain changed {old} -> {new}; every client link changes with "
+          f"it, so reissue them from: menu list")
+
+
+# --------------------------------------------------------------------------
+# Backup and restore
+# --------------------------------------------------------------------------
+
+def _shadow_hashes(names):
+    """Password hashes for our tunnel users only. Never printed anywhere."""
+    hashes = {}
+    try:
+        with open(SHADOW_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                fields = line.rstrip("\n").split(":")
+                if len(fields) > 1 and fields[0] in names and fields[1] not in (
+                        "", "*", "!", "x"):
+                    hashes[fields[0]] = fields[1]
+    except OSError:
+        pass
+    return hashes
+
+
+def backup(state, path=None):
+    if not path:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = f"/root/vps-autoscript-backup-{stamp}.json"
+    token = None
+    try:
+        with open(DOWNLOAD_TOKEN_PATH, encoding="utf-8") as fh:
+            token = fh.read().strip() or None
+    except OSError:
+        pass
+    payload = {
+        "format": "vps-autoscript-backup", "version": 2,
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "state": state,
+        "ssh_password_hashes": _shadow_hashes(
+            {a["name"] for a in state["ssh"]}),
+        "download_token": token,
+    }
+    # 0600 from the first byte (atomic_write chmods before the rename):
+    # this file holds every account secret and SSH password hash.
+    atomic_write(path, json.dumps(payload, indent=2) + "\n", 0o600)
+    print(f"backup written to {path} (mode 0600): "
+          f"{len(state['ssh'])} ssh account(s), "
+          f"{len(state['xray'])} xray account(s), "
+          f"{len(payload['ssh_password_hashes'])} password hash(es), "
+          f"download token {'included' if token else 'absent'}")
+    print("it does not hold the TLS certificate or the OpenVPN PKI; a "
+          "restore onto a new box still needs install.sh run first")
+    return path
+
+
+def restore(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except OSError as exc:
+        die(f"cannot read {path}: {exc}")
+    except json.JSONDecodeError as exc:
+        die(f"{path} is not valid JSON: {exc}")
+    if payload.get("format") != "vps-autoscript-backup" or "state" not in payload:
+        die(f"{path} is not a vps-autoscript backup")
+    state = migrate_state(payload["state"])
+    if not DOMAIN_RE.match(state.get("domain", "")):
+        die("backup has no usable domain")
+    hashes = payload.get("ssh_password_hashes") or {}
+    # Validate everything before touching a single system user.
+    for acct in state["ssh"]:
+        check_name(acct["name"])
+        if acct["name"] == "root":
+            die("backup tries to manage root; refusing it")
+        datetime.date.fromisoformat(acct["expiry"])
+        if not TEST_MODE:
+            try:
+                if pwd.getpwnam(acct["name"]).pw_uid < 1000:
+                    die(f"{acct['name']} is a system user on this box; "
+                        f"refusing to overwrite it")
+            except KeyError:
+                pass
+    for acct in state["xray"]:
+        normalize_kind(acct["protocol"])
+        check_name(acct["name"])
+    if not TEST_MODE:
+        system_run(["groupadd", "-f", "vps-tunnel"], check=False)
+    restored, passwordless = [], []
+    for acct in state["ssh"]:
+        name = acct["name"]
+        exists = False
+        if not TEST_MODE:
+            try:
+                pwd.getpwnam(name)
+                exists = True
+            except KeyError:
+                pass
+        if exists:
+            system_run(["usermod", "-s", "/bin/false", "-e", acct["expiry"],
+                        "-a", "-G", "vps-tunnel", name])
+        else:
+            system_run(["useradd", "-M", "-N", "-s", "/bin/false",
+                        "-e", acct["expiry"], "-G", "vps-tunnel", name])
+        if hashes.get(name):
+            system_run(["chpasswd", "-e"], input=f"{name}:{hashes[name]}\n",
+                       text=True)
+            restored.append(name)
+        else:
+            passwordless.append(name)
+    if payload.get("download_token"):
+        atomic_write(DOWNLOAD_TOKEN_PATH, payload["download_token"] + "\n",
+                     0o600)
+    save_state(state)
+    render_xray(state)
+    print(f"restored {state['domain']}: {len(state['ssh'])} ssh account(s) "
+          f"({len(restored)} with their old password), "
+          f"{len(state['xray'])} xray account(s)")
+    if passwordless:
+        print("no password hash in the backup, so these SSH accounts "
+              "cannot log in until recreated: " + ", ".join(passwordless))
+    return state
+
+
+# --------------------------------------------------------------------------
+# Daily reboot, Telegram setup, uninstall
+# --------------------------------------------------------------------------
+
+def reboot_settings(action, time=None):
+    timer = "vps-autoscript-reboot.timer"
+    if action == "status":
+        drop_in = f"{SYSTEMD_DIR}/{timer}.d/override.conf"
+        if os.path.isfile(drop_in):
+            with open(drop_in, encoding="utf-8") as fh:
+                print("scheduled time override:\n" + fh.read().strip())
+        if TEST_MODE:
+            print("timer state is not available in test mode")
+            return
+        for query in ("is-enabled", "is-active"):
+            result = subprocess.run(["systemctl", query, timer],
+                                    capture_output=True, text=True)
+            print(f"{timer} {query}: {result.stdout.strip() or 'unknown'}")
+        result = subprocess.run(["systemctl", "list-timers", "--no-pager",
+                                 timer], capture_output=True, text=True)
+        if result.stdout.strip():
+            print(result.stdout.strip())
+        return
+    if action == "disable":
+        system_run(["systemctl", "disable", "--now", timer], check=False)
+        print("daily reboot disabled")
+        return
+    if action != "enable":
+        die("reboot-settings takes enable, disable or status")
+    if time:
+        match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", time)
+        if not match:
+            die("time must be HH:MM, 24-hour")
+        # A drop-in, so the installer's unit is never edited in place. The
+        # empty OnCalendar= first clears the unit's own schedule.
+        atomic_write(f"{SYSTEMD_DIR}/{timer}.d/override.conf",
+                     "[Timer]\nOnCalendar=\n"
+                     f"OnCalendar=*-*-* {time}:00\nPersistent=false\n",
+                     0o644)
+        system_run(["systemctl", "daemon-reload"])
+    system_run(["systemctl", "enable", "--now", timer])
+    print("daily reboot enabled" + (f" at {time} server time" if time else ""))
+
+
+def setup_telegram(admins=None, token=None):
+    # The token never comes from argv, where every local user could read it
+    # out of the process list: environment, or a hidden prompt.
+    token = token or os.environ.get("TELEGRAM_TOKEN") or getpass.getpass(
+        "Telegram bot token (from @BotFather): ").strip()
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token or ""):
+        die("that does not look like a Telegram bot token")
+    if not admins:
+        admins = input("admin Telegram user id(s), comma separated: ")
+    ids = [part.strip() for part in str(admins).split(",") if part.strip()]
+    if not ids or not all(part.isdigit() for part in ids):
+        die("admin ids must be numeric Telegram user ids, comma separated")
+    atomic_write(TELEGRAM_ENV,
+                 f"TELEGRAM_TOKEN={token}\n"
+                 f"TELEGRAM_ADMINS={','.join(ids)}\n", 0o600)
+    system_run(["systemctl", "enable", "--now", "vps-autoscript-telegram"])
+    print(f"Telegram bot configured for {len(ids)} admin(s), credentials in "
+          f"{TELEGRAM_ENV} (0600), service enabled. Send the bot /help")
+
+
+# Paths this project owns outright. Shared package configs are handled
+# separately below and only removed when they carry our marker.
+OWN_PATHS = [
+    "/etc/ssh/sshd_config.d/99-vps-autoscript.conf",
+    "/etc/nginx/sites-available/vps-autoscript",
+    "/etc/nginx/sites-enabled/vps-autoscript",
+    "/etc/nginx/conf.d/vps-autoscript.conf",
+    "/etc/nginx/vps-autoscript-ws.conf",
+    "/etc/nginx/vps-autoscript-grpc.conf",
+    "/etc/stunnel/vps-autoscript.conf",
+    "/etc/fail2ban/jail.d/vps-autoscript.local",
+    "/etc/sysctl.d/99-vps-autoscript.conf",
+    "/etc/letsencrypt/renewal-hooks/deploy/vps-autoscript.sh",
+    "/etc/openvpn/server/server-tcp.conf",
+    "/etc/openvpn/server/server-udp.conf",
+    "/var/log/vps-autoscript",
+    "/var/log/vps-autoscript-install.log",
+    "/usr/local/lib/vps-autoscript",
+]
+OUR_UNITS = ["ssh-ws", "ovpn-ws", "vps-autoscript-nat",
+             "vps-autoscript-stunnel", "vps-autoscript-telegram",
+             "vps-autoscript-enforce.timer", "vps-autoscript-enforce",
+             "vps-autoscript-prune.timer", "vps-autoscript-prune",
+             "vps-autoscript-reboot.timer", "vps-autoscript-reboot",
+             "vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
+             "vps-autoscript-udpgw@7300", "badvpn-udpgw@7100",
+             "badvpn-udpgw@7200", "badvpn-udpgw@7300",
+             "openvpn-server@server-tcp", "openvpn-server@server-udp",
+             "vps-autoscript-backup.timer", "vps-autoscript-backup",
+             "vps-autoscript-autobackup.timer", "danted", "haproxy", "xray"]
+
+
+def _remove(path):
+    """Remove one of our paths, refusing anything that looks like a system
+    directory no matter how it got onto the list."""
+    real = os.path.abspath(path)
+    if real in ("/", "/etc", "/usr", "/usr/local", "/var", "/var/log",
+                "/root", "/home") or len(real.split("/")) < 3:
+        print(f"refusing to remove {real}")
+        return
+    if TEST_MODE:
+        print(f"(test mode) would remove {real}")
+        return
+    if os.path.islink(real) or os.path.isfile(real):
+        os.unlink(real)
+    elif os.path.isdir(real):
+        shutil.rmtree(real)
+    else:
+        return
+    print(f"removed {real}")
+
+
+def uninstall(state, yes=False):
+    if not yes:
+        die("uninstall deletes every account, the state file and this "
+            "project's configs and units. Packages stay installed and root "
+            "SSH is left alone. Re-run with --yes if that is what you want")
+    for unit in OUR_UNITS:
+        if TEST_MODE or unit_exists(unit):
+            system_run(["systemctl", "disable", "--now", unit], check=False)
+    for acct in state["ssh"]:
+        if acct["name"] != "root":
+            system_run(["userdel", acct["name"]], check=False)
+            print(f"removed tunnel user {acct['name']}")
+    for name in os.listdir(SYSTEMD_DIR) if os.path.isdir(SYSTEMD_DIR) else ():
+        if name.startswith(("vps-autoscript", "ssh-ws.", "ovpn-ws.",
+                            "badvpn-udpgw")):
+            _remove(os.path.join(SYSTEMD_DIR, name))
+    # HAProxy's config is a package file the installer replaced; only take
+    # it away when it is recognisably ours.
+    try:
+        with open("/etc/haproxy/haproxy.cfg", encoding="utf-8") as fh:
+            if "vps-autoscript" in fh.read():
+                _remove("/etc/haproxy/haproxy.cfg")
+    except OSError:
+        pass
+    for path in OWN_PATHS + [XRAY_CONFIG, ETC_DIR]:
+        _remove(path)
+    menu = "/usr/local/sbin/menu"
+    if os.path.islink(menu) and "vps-autoscript" in os.readlink(menu):
+        _remove(menu)
+    system_run(["systemctl", "daemon-reload"], check=False)
+    if not TEST_MODE and shutil.which("sshd"):
+        # Our drop-in is gone; prove the remaining config is valid before
+        # reloading, so root SSH can never be the casualty of an uninstall.
+        if subprocess.run(["sshd", "-t"]).returncode == 0:
+            system_run(["systemctl", "reload", "ssh"], check=False)
+        else:
+            print("sshd -t failed without our drop-in, so SSH was NOT "
+                  "reloaded; fix /etc/ssh/sshd_config before you log out")
+    print("vps-autoscript removed. Packages (nginx, HAProxy, Xray, "
+          "OpenVPN, Dropbear and the rest), the TLS certificate under "
+          "/etc/letsencrypt and any backups were left in place on purpose")
+
+
+# --------------------------------------------------------------------------
+# Operator extras: limits, bandwidth, housekeeping, bot, DNS, updates
+# --------------------------------------------------------------------------
+
+def check_limit_report(state, kind=None):
+    """Usage against quota and IP/session limit for every account."""
+    rows = []
+    if kind in (None, "ssh"):
+        sessions = ssh_sessions()
+        for acct in state["ssh"]:
+            rows.append(f"ssh          {acct['name']}  "
+                        f"{len(sessions.get(acct['name'], ()))} session(s)"
+                        + (f" of {acct['ip_limit']}" if acct["ip_limit"]
+                           else " (no session limit)")
+                        + f"  expires {acct['expiry']}"
+                        + ("  DISABLED" if acct["disabled"] else ""))
+    for acct in state["xray"]:
+        if kind and acct["protocol"] != kind:
+            continue
+        quota = (f"{format_bytes(acct['used_bytes'])} of "
+                 f"{format_bytes(acct['quota_bytes'])} "
+                 f"({100 * acct['used_bytes'] / acct['quota_bytes']:.1f}%)"
+                 if acct["quota_bytes"] else
+                 f"{format_bytes(acct['used_bytes'])} (no quota)")
+        rows.append(f"{acct['protocol']:<12} {acct['name']}  {quota}  "
+                    + (f"limit {acct['ip_limit']} IP(s)  "
+                       if acct["ip_limit"] else "")
+                    + f"expires {acct['expiry']}"
+                    + (f"  DISABLED ({acct['disabled_reason']})"
+                       if acct["disabled"] else ""))
+    print("\n".join(rows) if rows else "no accounts")
+
+
+def expired_report(state, within_days=3):
+    today = datetime.date.today()
+    found = False
+    for kind, pool in (("ssh", state["ssh"]), (None, state["xray"])):
+        for acct in pool:
+            expiry = datetime.date.fromisoformat(acct["expiry"])
+            label = kind or acct["protocol"]
+            if expiry < today:
+                print(f"EXPIRED   {label:<12} {acct['name']}  {acct['expiry']}")
+                found = True
+            elif expiry <= today + datetime.timedelta(days=within_days):
+                print(f"soon      {label:<12} {acct['name']}  {acct['expiry']} "
+                      f"({(expiry - today).days} day(s) left)")
+                found = True
+    if not found:
+        print(f"nothing expired, nothing expiring within {within_days} days")
+
+
+PORT_TABLE = [
+    ("tcp", "22/2222/2223", "OpenSSH"), ("tcp", "109/143", "Dropbear"),
+    ("tcp", "445/777", "SSH over SSL (stunnel)"),
+    ("tcp", "443/8443/2096/2087",
+     "HAProxy TLS: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws"),
+    ("tcp", "80/8080/8880", "HAProxy HTTP, same paths, plus ACME/downloads"),
+    ("tcp", "2053", "nginx gRPC TLS: vmess-grpc vless-grpc trojan-grpc"),
+    ("tcp", "1080", "SOCKS5 (dante), SSH username/password"),
+    ("tcp+udp", "1194", "OpenVPN"), ("tcp+udp", "8388", "Shadowsocks direct"),
+    ("udp", "127.0.0.1:7100/7200/7300", "badvpn-udpgw (through the tunnel)"),
+    ("tcp", "127.0.0.1:10001-10007", "Xray WS and gRPC inbounds (loopback)"),
+    ("tcp", "127.0.0.1:10012/10015", "OpenVPN-WS and SSH-WS proxies (loopback)"),
+    ("tcp", "127.0.0.1:10080", "nginx default site (loopback)"),
+    ("tcp", "127.0.0.1:10085", "Xray stats API (loopback only)"),
+    ("udp", "53", "SlowDNS, only if the optional setup was run"),
+]
+
+
+def ports_report():
+    listening = listening_ports()
+    for proto, ports, what in PORT_TABLE:
+        numbers = [int(n) for n in re.findall(
+            r"\b(\d{2,5})\b", ports.replace("127.0.0.1", "")) if int(n) > 20]
+        up = [n for n in numbers
+              if n in listening["tcp"] or n in listening["udp"]]
+        mark = "up" if numbers and len(up) == len(numbers) else (
+            "partly up" if up else "not listening")
+        print(f"{proto:<7} {ports:<28} {what}  [{mark}]")
+
+
+def bandwidth():
+    if shutil.which("vnstat") and not TEST_MODE:
+        for args in (["vnstat"], ["vnstat", "-m"]):
+            try:
+                result = subprocess.run(args, capture_output=True, text=True,
+                                        timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                break
+            if result.stdout.strip():
+                print(result.stdout.strip() + "\n")
+        return
+    print("vnstat not available; interface counters since boot:")
+    try:
+        with open("/proc/net/dev", encoding="utf-8") as fh:
+            rows = fh.read().splitlines()[2:]
+    except OSError:
+        rows = []
+    for row in rows:
+        name, _, rest = row.partition(":")
+        fields = rest.split()
+        if len(fields) >= 9 and name.strip() != "lo":
+            print(f"{name.strip()}: received {format_bytes(int(fields[0]))}, "
+                  f"sent {format_bytes(int(fields[8]))}")
+
+
+def clear_cache():
+    """Package cache, old journal, and the page cache. Nothing else.
+
+    Dropping the page cache is the old menu's party trick; the kernel
+    would reclaim that memory on demand anyway, so it makes the free
+    number prettier and the next reads slower. Done because it was asked
+    for, said out loud because it is true.
+    """
+    if TEST_MODE:
+        print("clear-cache skipped in test mode")
+        return
+    system_run(["apt-get", "clean"], check=False)
+    system_run(["journalctl", "--vacuum-time=7d"], check=False)
+    os.sync()
+    try:
+        with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+    except OSError as exc:
+        print(f"page cache not dropped ({exc}); apt and journal still cleaned")
+        return
+    print("apt cache cleaned, journal vacuumed to 7 days, page cache dropped")
+
+
+def clear_logs():
+    """Truncate this project's logs (not delete: daemons hold them open)
+    and vacuum the journal to a day. System logs are not ours to erase."""
+    paths = [ACCESS_LOG, "/var/log/vps-autoscript-install.log"]
+    log_dir = os.path.dirname(ACCESS_LOG)
+    if os.path.isdir(log_dir):
+        paths += [os.path.join(log_dir, n) for n in os.listdir(log_dir)
+                  if n.endswith(".log")]
+    cleared = []
+    for path in sorted(set(paths)):
+        if TEST_MODE and not path.startswith(("/tmp/", ETC_DIR)):
+            continue
+        try:
+            if os.path.isfile(path):
+                with open(path, "w", encoding="utf-8"):
+                    pass
+                cleared.append(path)
+        except OSError as exc:
+            print(f"could not clear {path}: {exc}")
+    if not TEST_MODE:
+        system_run(["journalctl", "--vacuum-time=1d"], check=False)
+    print("cleared: " + (", ".join(cleared) or "no project logs found")
+          + ("" if TEST_MODE else "; journal vacuumed to 1 day"))
+
+
+def fix_cert(state):
+    domain = state["domain"]
+    result = system_run(["certbot", "renew", "--force-renewal",
+                         "--cert-name", domain, "--non-interactive"],
+                        check=False)
+    if result.returncode != 0:
+        print("no usable certbot lineage to force-renew; issuing afresh")
+        system_run(["certbot", "certonly", "--webroot", "-w", WEBROOT,
+                    "-d", domain, "--cert-name", domain, "--non-interactive",
+                    "--agree-tos", "--key-type", "ecdsa",
+                    "--elliptic-curve", "secp384r1",
+                    "--register-unsafely-without-email", "--force-renewal"])
+    refresh_tls(domain)
+    _reload_proxies()
+    print(f"certificate for {domain} reissued, bundle refreshed, "
+          f"HAProxy and nginx reloaded")
+
+
+def lock(state, kind, name):
+    kind = normalize_kind(kind)
+    acct = find_account(state, kind, name)
+    acct["disabled"] = True
+    acct["disabled_reason"] = "locked by operator"
+    save_state(state)
+    if kind == "ssh":
+        system_run(["usermod", "-L", name], check=False)
+        for pid, _s, _c in ssh_sessions().get(name, ()):
+            _terminate(pid)
+    else:
+        render_xray(state)
+    print(f"locked {kind} {name} (unlock with: menu unlock {kind} {name})")
+
+
+def kick(state, kind="all", name=None):
+    """Drop live connections. SSH can be kicked per user; Xray cannot.
+
+    Xray has no API to close one user's connections, so kicking any Xray
+    account or protocol restarts Xray and drops every Xray user for a
+    second or two. Said here rather than pretended otherwise.
+    """
+    kind = "all" if (kind or "all") == "all" else normalize_kind(kind)
+    if name and kind == "all":
+        die("give a kind as well as a name, e.g. kick ssh alice")
+    if name:
+        find_account(state, kind, name)
+    kicked = 0
+    if kind in ("all", "ssh"):
+        sessions = ssh_sessions()
+        for acct in state["ssh"]:
+            if name and acct["name"] != name:
+                continue
+            for pid, _s, _c in sessions.get(acct["name"], ()):
+                _terminate(pid)
+                kicked += 1
+        print(f"terminated {kicked} SSH session(s)")
+    if kind != "ssh":
+        system_run(["systemctl", "restart", "xray"])
+        print("Xray restarted, which drops every Xray connection "
+              "(there is no per-user kick in the Xray API)")
+
+
+def speedtest(megabytes=25):
+    """One-connection download and upload against Cloudflare's speed
+    endpoints. Honest about what it is: a single TCP stream to one anycast
+    edge, so it understates a fast link and is not comparable with a
+    multi-stream speed test."""
+    size = max(1, int(megabytes)) * 1000 * 1000
+    print(f"single connection, {megabytes} MB each way, "
+          f"speed.cloudflare.com")
+    start = time.monotonic()
+    got = 0
+    request = urllib.request.Request(
+        f"https://speed.cloudflare.com/__down?bytes={size}",
+        headers={"User-Agent": "vps-autoscript-speedtest"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        while True:
+            chunk = response.read(256 * 1024)
+            if not chunk:
+                break
+            got += len(chunk)
+    elapsed = max(time.monotonic() - start, 0.001)
+    print(f"download: {format_bytes(got)} in {elapsed:.2f}s = "
+          f"{got * 8 / elapsed / 1e6:.1f} Mbit/s")
+    payload = os.urandom(min(size, 10 * 1000 * 1000))
+    start = time.monotonic()
+    request = urllib.request.Request(
+        "https://speed.cloudflare.com/__up", data=payload, method="POST",
+        headers={"User-Agent": "vps-autoscript-speedtest",
+                 "Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        response.read()
+    elapsed = max(time.monotonic() - start, 0.001)
+    print(f"upload:   {format_bytes(len(payload))} in {elapsed:.2f}s = "
+          f"{len(payload) * 8 / elapsed / 1e6:.1f} Mbit/s")
+
+
+# --- Speed limit (tc) ------------------------------------------------------
+
+def default_interface(proc_root="/proc"):
+    try:
+        with open(f"{proc_root}/net/route", encoding="utf-8") as fh:
+            for line in fh.read().splitlines()[1:]:
+                fields = line.split()
+                if len(fields) > 2 and fields[1] == "00000000":
+                    return fields[0]
+    except OSError:
+        pass
+    return None
+
+
+def tc_commands(iface, mbps):
+    """Egress HTB plus ingress policing, both at the same rate.
+
+    Whole-interface, because that is what tc can do honestly here: it caps
+    the server, not one account. Per-account caps would need packet marks
+    per user, which Xray and sshd do not set.
+    """
+    rate = f"{mbps:g}mbit" if isinstance(mbps, float) else f"{mbps}mbit"
+    burst = f"{max(64, int(float(mbps) * 16))}k"
+    commands = [
+        ["tc", "qdisc", "add", "dev", iface, "root", "handle", "1:",
+         "htb", "default", "10"],
+        ["tc", "class", "add", "dev", iface, "parent", "1:", "classid",
+         "1:10", "htb", "rate", rate, "ceil", rate, "burst", burst],
+        ["tc", "qdisc", "add", "dev", iface, "parent", "1:10", "handle",
+         "10:", "fq_codel"],
+        ["tc", "qdisc", "add", "dev", iface, "handle", "ffff:", "ingress"],
+    ]
+    for prio, proto in ((1, "ip"), (2, "ipv6")):
+        commands.append(
+            ["tc", "filter", "add", "dev", iface, "parent", "ffff:",
+             "protocol", proto, "prio", str(prio), "u32", "match", "u32",
+             "0", "0", "police", "rate", rate, "burst", burst, "drop",
+             "flowid", ":1"])
+    return commands
+
+
+def _tc_clear(iface):
+    system_run(["tc", "qdisc", "del", "dev", iface, "root"], check=False)
+    system_run(["tc", "qdisc", "del", "dev", iface, "ingress"], check=False)
+
+
+def apply_speed_limit(state):
+    """Apply the stored limit. No limit stored is success, not an error:
+    the boot unit calls this on every start."""
+    mbps = state.get("speed_limit_mbps") or 0
+    if not mbps:
+        print("no speed limit set")
+        return 0
+    if TEST_MODE:
+        print(f"(test mode) would apply {mbps} Mbit/s")
+        return 0
+    iface = default_interface()
+    if not iface or not shutil.which("tc"):
+        die("no default interface or no tc (iproute2) on this box")
+    _tc_clear(iface)
+    for command in tc_commands(iface, mbps):
+        system_run(command)
+    print(f"speed limit {mbps} Mbit/s each way on {iface} "
+          f"(whole interface, not per account)")
+    return 0
+
+
+def ensure_speed_limit(state):
+    """Called by enforce: repair a vanished qdisc, never churn a live one
+    (rebuilding HTB every minute would reset queues under real traffic).
+    Persistence across reboots is the boot unit calling limit-speed apply,
+    with the rate itself kept in the state file."""
+    if TEST_MODE or not state.get("speed_limit_mbps"):
+        return
+    iface = default_interface()
+    if not iface or not shutil.which("tc"):
+        return
+    result = subprocess.run(["tc", "qdisc", "show", "dev", iface],
+                            capture_output=True, text=True, timeout=10)
+    if "htb" not in result.stdout:
+        try:
+            apply_speed_limit(state)
+        except (ManageError, subprocess.CalledProcessError) as exc:
+            print(f"could not reapply speed limit: {exc}", file=sys.stderr)
+
+
+def limit_speed(state, action, mbps=None):
+    if action == "apply":
+        return apply_speed_limit(state)
+    if action == "status":
+        print(f"stored limit: {state.get('speed_limit_mbps') or 'none'}"
+              + (" Mbit/s" if state.get("speed_limit_mbps") else ""))
+        iface = default_interface()
+        if iface and shutil.which("tc") and not TEST_MODE:
+            for args in (["tc", "qdisc", "show", "dev", iface],
+                         ["tc", "class", "show", "dev", iface]):
+                result = subprocess.run(args, capture_output=True, text=True)
+                print(result.stdout.strip())
+        return 0
+    if action == "clear":
+        state["speed_limit_mbps"] = 0
+        save_state(state)
+        if not TEST_MODE and default_interface():
+            _tc_clear(default_interface())
+        print("speed limit cleared")
+        return 0
+    if action != "set":
+        die("limit-speed takes set, clear, status or apply")
+    if not mbps or float(mbps) <= 0:
+        die("give a positive rate, e.g. limit-speed set 50")
+    state["speed_limit_mbps"] = float(mbps) if float(mbps) % 1 else int(mbps)
+    save_state(state)
+    return apply_speed_limit(state)
+
+
+
+# --- Autobackup and rclone ------------------------------------------------
+
+def backup_dir():
+    return f"{ETC_DIR}/backups"
+
+
+def _rclone_copy(state, path, required=False):
+    remote = state.get("rclone_remote") or ""
+    if not remote:
+        return
+    if not shutil.which("rclone") and not TEST_MODE:
+        message = f"rclone remote {remote} is set but rclone is not installed"
+        if required:
+            die(message)
+        print(f"warning: {message}; local backup kept")
+        return
+    result = system_run(["rclone", "copy", path, remote], check=False)
+    if result.returncode != 0:
+        if required:
+            die(f"rclone copy to {remote} failed")
+        print(f"warning: rclone copy to {remote} failed; local backup kept")
+    else:
+        print(f"copied to rclone remote {remote}")
+
+
+def auto_backup(state, keep=7, rclone_required=False):
+    """Non-interactive daily backup with rotation, for the timer.
+
+    Same 0600 payload as `backup`, into /etc/vps-autoscript/backups,
+    keeping the newest `keep` files, and copied with rclone when a remote
+    is configured. A failed rclone copy never fails the local backup.
+    """
+    os.makedirs(backup_dir(), exist_ok=True)
+    if not TEST_MODE:
+        os.chmod(backup_dir(), 0o700)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    path = backup(state, f"{backup_dir()}/vps-autoscript-backup-{stamp}.json")
+    files = sorted(
+        (os.path.join(backup_dir(), n) for n in os.listdir(backup_dir())
+         if n.startswith("vps-autoscript-backup-") and n.endswith(".json")),
+        key=lambda p: (os.path.getmtime(p), p))
+    for old in files[:-keep] if keep > 0 else ():
+        os.unlink(old)
+        print(f"rotated out {old}")
+    _rclone_copy(state, path, required=rclone_required)
+    return path
+
+
+def _timer_control(candidates, action, label):
+    unit = next((u for u in candidates if TEST_MODE or unit_exists(u)), None)
+    if unit is None:
+        die(f"no {label} timer unit found ({' or '.join(candidates)}); "
+            f"the installer provides it, this command only switches it")
+    if action == "status":
+        print(f"{unit}")
+        if not TEST_MODE:
+            for query in ("is-enabled", "is-active"):
+                result = subprocess.run(["systemctl", query, unit],
+                                        capture_output=True, text=True)
+                print(f"  {query}: {result.stdout.strip() or 'unknown'}")
+            result = subprocess.run(["systemctl", "list-timers", "--no-pager",
+                                     unit], capture_output=True, text=True)
+            if result.stdout.strip():
+                print(result.stdout.strip())
+        return unit
+    verb = "enable" if action == "enable" else "disable"
+    system_run(["systemctl", verb, "--now", unit])
+    print(f"{label} {verb}d ({unit})")
+    return unit
+
+
+def autobackup_settings(state, action):
+    _timer_control(["vps-autoscript-backup.timer",
+                    "vps-autoscript-autobackup.timer"], action, "autobackup")
+    if action == "status":
+        files = sorted(os.listdir(backup_dir())) if os.path.isdir(
+            backup_dir()) else []
+        print(f"backups in {backup_dir()}: {len(files)}"
+              + (f", newest {files[-1]}" if files else ""))
+        print(f"rclone remote: {state.get('rclone_remote') or 'not set'}")
+
+
+def rclone_backup(state, remote=None, clear=False):
+    if clear:
+        state["rclone_remote"] = ""
+        save_state(state)
+        print("rclone remote cleared; autobackup stays local")
+        return
+    if remote:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+:[^\s]*", remote):
+            die("remote must look like name:path, as configured in rclone "
+                "itself (run rclone config first; no credentials live here)")
+        state["rclone_remote"] = remote
+        save_state(state)
+    if not state.get("rclone_remote"):
+        die("no rclone remote set; use rclone-backup --remote name:path")
+    # The local backup is written first either way; an explicit rclone
+    # request then fails loudly if the copy cannot be made.
+    auto_backup(state, rclone_required=True)
+
+
+def autokill_settings(action):
+    """The multi-login killer is the minutely enforce timer: IP limits for
+    Xray, newest-session termination for SSH. This switches that timer."""
+    _timer_control(["vps-autoscript-enforce.timer"], action, "autokill/enforce")
+
+
+# --- Telegram bot controls and notifications -------------------------------
+
+def _telegram_credentials(path=None):
+    values = {}
+    try:
+        with open(path or TELEGRAM_ENV, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        return None, []
+    admins = [int(p) for p in values.get("TELEGRAM_ADMINS", "").split(",")
+              if p.strip().isdigit()]
+    return values.get("TELEGRAM_TOKEN") or None, admins
+
+
+def notify(state, text):
+    """Best-effort Telegram note to the admins. Never carries a secret,
+    password or client link, and never fails the operation that sent it."""
+    if TEST_MODE or not state.get("telegram_notify", True):
+        return False
+    token, admins = _telegram_credentials()
+    if not token or not admins:
+        return False
+    sent = False
+    for admin in admins:
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=json.dumps({"chat_id": admin,
+                             "text": f"[{state.get('domain', 'vps')}] {text}"}
+                            ).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                response.read()
+            sent = True
+        except (OSError, urllib.error.URLError):
+            pass  # a dead bot must not break account creation
+    return sent
+
+
+def bot_notification(state, action):
+    if action == "status":
+        token, admins = _telegram_credentials()
+        print(f"notifications: "
+              f"{'on' if state.get('telegram_notify', True) else 'off'}; "
+              f"bot {'configured for ' + str(len(admins)) + ' admin(s)' if token else 'not set up (menu setup-telegram)'}")
+        return
+    state["telegram_notify"] = action == "enable"
+    save_state(state)
+    print(f"Telegram notifications {'enabled' if action == 'enable' else 'disabled'} "
+          f"(account created, expired accounts removed; never secrets)")
+
+
+def bot_control(action):
+    unit = "vps-autoscript-telegram"
+    if action == "remove":
+        system_run(["systemctl", "disable", "--now", unit], check=False)
+        if os.path.isfile(TELEGRAM_ENV):
+            os.unlink(TELEGRAM_ENV)
+        print("Telegram bot stopped, disabled and its token file deleted")
+        return
+    if action == "status":
+        if TEST_MODE:
+            print("bot status is not available in test mode")
+            return
+        for query in ("is-enabled", "is-active"):
+            result = subprocess.run(["systemctl", query, unit],
+                                    capture_output=True, text=True)
+            print(f"{unit} {query}: {result.stdout.strip() or 'unknown'}")
+        return
+    if action not in ("start", "stop", "restart"):
+        die("bot takes start, stop, restart, status or remove")
+    if action == "start" and not _telegram_credentials()[0]:
+        die("no bot configured yet; run menu setup-telegram")
+    system_run(["systemctl", action, unit])
+    print(f"Telegram bot {action}ed" if action != "stop"
+          else "Telegram bot stopped")
+
+
+# --- Cloudflare DNS, update, SlowDNS, UDP ----------------------------------
+
+def zone_candidates(domain):
+    labels = domain.split(".")
+    return [".".join(labels[i:]) for i in range(len(labels) - 1)]
+
+
+def _cloudflare(token, method, path, payload=None, opener=None):
+    request = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4{path}",
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Authorization": f"Bearer {token}",
+                 "Content-Type": "application/json"},
+        method=method)
+    try:
+        with (opener or urllib.request.urlopen)(request, timeout=30) as r:
+            body = json.loads(r.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        die(f"Cloudflare API {method} {path} failed (HTTP {exc.code}): "
+            f"{detail}")
+    if not body.get("success"):
+        die(f"Cloudflare API error: {body.get('errors')}")
+    return body.get("result")
+
+
+def cloudflare_dns(state, domain=None, ip=None, proxied=False):
+    """Point an A record at this server with the operator's own token.
+
+    The token comes from $CLOUDFLARE_API_TOKEN or a hidden prompt, is used
+    for this one run and is never stored. DNS-only by default, because a
+    proxied record breaks most of these protocols outright.
+    """
+    domain = domain or state["domain"]
+    if not DOMAIN_RE.match(domain):
+        die(f"that does not look like a domain: {domain}")
+    ip = ip or server_ipv4()
+    if not ip or ipaddress.ip_address(ip).is_private:
+        die(f"this server's route address is {ip or 'unknown'}, which is "
+            f"not a public A record; give --ip with the public address")
+    token = os.environ.get("CLOUDFLARE_API_TOKEN") or getpass.getpass(
+        "Cloudflare API token (Zone DNS edit): ").strip()
+    if not token:
+        die("no Cloudflare token given")
+    zone = None
+    for candidate in zone_candidates(domain):
+        zones = _cloudflare(token, "GET",
+                            f"/zones?name={urllib.parse.quote(candidate)}")
+        if zones:
+            zone = zones[0]
+            break
+    if not zone:
+        die(f"no Cloudflare zone found for {domain} with that token")
+    records = _cloudflare(
+        token, "GET",
+        f"/zones/{zone['id']}/dns_records?type=A&name="
+        f"{urllib.parse.quote(domain)}")
+    payload = {"type": "A", "name": domain, "content": ip, "ttl": 120,
+               "proxied": bool(proxied)}
+    if records:
+        _cloudflare(token, "PUT",
+                    f"/zones/{zone['id']}/dns_records/{records[0]['id']}",
+                    payload)
+        print(f"updated A record {domain} -> {ip} in zone {zone['name']} "
+              f"({'proxied' if proxied else 'DNS only'})")
+    else:
+        _cloudflare(token, "POST", f"/zones/{zone['id']}/dns_records", payload)
+        print(f"created A record {domain} -> {ip} in zone {zone['name']} "
+              f"({'proxied' if proxied else 'DNS only'})")
+
+
+def update_script(state, yes=False):
+    """Fetch this project's own installer and, only with --yes, run it.
+
+    Without --yes it downloads, shows the size and sha256, and stops:
+    piping the internet into bash unseen is how the old scripts got their
+    reputation. The installer itself hash-checks the components it fetches
+    and keeps existing accounts.
+    """
+    url = f"{REPO_RAW}/install.sh"
+    with urllib.request.urlopen(url, timeout=60) as response:
+        script = response.read()
+    if len(script) < 1000 or b"vps-autoscript" not in script:
+        die(f"{url} did not return a plausible installer "
+            f"({len(script)} bytes); refusing it")
+    digest = hashlib.sha256(script).hexdigest()
+    fd, path = tempfile.mkstemp(prefix="vps-autoscript-install-",
+                                suffix=".sh")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(script)
+    os.chmod(path, 0o700)
+    print(f"downloaded {url}\n  {len(script)} bytes, sha256 {digest}\n"
+          f"  saved to {path}")
+    if not yes:
+        print("not run. Read it, then: menu update --yes   "
+              f"(it reruns the installer for {state['domain']}, keeping "
+              f"accounts)")
+        return
+    system_run(["bash", path, "--domain", state["domain"],
+                "--skip-dns-check"])
+
+
+def slowdns(state, action, extra=()):
+    if action == "setup":
+        if not os.access(SLOWDNS_SETUP, os.X_OK):
+            die(f"{SLOWDNS_SETUP} is not present; SlowDNS (iodine) is an "
+                f"optional installer extra and needs an NS delegation for "
+                f"a subdomain as well, so there is nothing honest to run")
+        env = {**os.environ, "DOMAIN": state["domain"]}
+        system_run([SLOWDNS_SETUP, *extra], env=env)
+        return
+    ports = listening_ports()
+    print(f"setup script: {'present' if os.path.isfile(SLOWDNS_SETUP) else 'absent'} "
+          f"({SLOWDNS_SETUP})")
+    print(f"UDP 53: {'listening' if 53 in ports['udp'] else 'not listening'}")
+    for unit in ("iodine", "vps-autoscript-slowdns", "dnstt"):
+        if unit_exists(unit):
+            result = subprocess.run(["systemctl", "is-active", unit],
+                                    capture_output=True, text=True)
+            print(f"{unit}: {result.stdout.strip()}")
+    print("SlowDNS here is iodine, set up on request; it is not dnstt and "
+          "it needs NS records delegating a subdomain to this server")
+
+
+def udp_status():
+    ports = listening_ports()
+    for port, what in ((7100, "badvpn-udpgw"), (7200, "badvpn-udpgw"),
+                       (7300, "badvpn-udpgw"), (1194, "OpenVPN UDP"),
+                       (8388, "Shadowsocks UDP"), (53, "SlowDNS (optional)")):
+        print(f"udp {port:<6} {what:<20} "
+              f"{'listening' if port in ports['udp'] else 'not listening'}")
+    for unit in OPTIONAL_SERVICES + ["danted"]:
+        if ("udpgw" in unit or "udp" in unit or unit == "danted") \
+                and unit_exists(unit):
+            result = subprocess.run(["systemctl", "is-active", unit],
+                                    capture_output=True, text=True)
+            print(f"{unit}: {result.stdout.strip()}")
+    print("UDP for clients is badvpn-udpgw through the SSH tunnel, plus "
+          "OpenVPN and Shadowsocks UDP; there is no separate proprietary "
+          "UDP daemon in this stack")
+
+
+# --------------------------------------------------------------------------
+# Interactive menu
+# --------------------------------------------------------------------------
+
+def _ask(label, default=None):
+    answer = input(f"{label}" + (f" [{default}]" if default is not None
+                                 else "") + ": ").strip()
+    return answer or ("" if default is None else str(default))
+
+
+def _ask_int(label, default=None):
+    return int(_ask(label, default))
+
+
+def _ask_float_or_none(label):
+    answer = _ask(label + " (blank = leave alone, 0 = unlimited)")
+    return None if answer == "" else float(answer)
+
+
+def _ask_kind(label="kind (ssh/vmess/vless/trojan/shadowsocks)"):
+    return normalize_kind(_ask(label))
+
+
+def _check_login_prompt(state):
+    kind = _ask("kind (ssh/vmess/vless/trojan/shadowsocks, blank = all)")
+    online(state, normalize_kind(kind) if kind else None)
+
+
+def _speed_prompt(state):
+    action = _ask("set/clear/status", "status").lower()
+    limit_speed(state, action,
+                float(_ask("Mbit/s")) if action == "set" else None)
 
 
 def interactive(state):
+    def add_xray_prompt():
+        add_xray(state, _ask_kind("protocol (vmess/vless/trojan/shadowsocks)"),
+                 _ask("name"), _ask_int("days", 30),
+                 quota_gb=float(_ask("quota GB (0 = unlimited)", 0)),
+                 ip_limit=_ask_int("IP limit (0 = unlimited)", 0))
+
+    def trial_prompt():
+        kind = _ask_kind()
+        trial(state, kind, _ask_int("days", 1),
+              quota_gb=0 if kind == "ssh" else float(
+                  _ask("quota GB (0 = unlimited)", 0)),
+              ip_limit=_ask_int("IP/session limit (0 = unlimited)", 0))
+
+    def limits_prompt():
+        kind, name = _ask_kind(), _ask("name")
+        quota = None if kind == "ssh" else _ask_float_or_none("quota GB")
+        limit = _ask_float_or_none("IP/session limit")
+        set_limits(state, kind, name, quota_gb=quota,
+                   ip_limit=None if limit is None else int(limit))
+
+    def reboot_prompt():
+        action = _ask("enable/disable/status", "status").lower()
+        reboot_settings(action, _ask("time HH:MM (blank = unit default)")
+                        or None if action == "enable" else None)
+
+    def uninstall_prompt():
+        print("This deletes every account, the state and this project's "
+              "configs and units. Packages and root SSH stay.")
+        if _ask("type DELETE to go ahead") == "DELETE":
+            uninstall(state, yes=True)
+            raise SystemExit(0)
+        print("cancelled")
+
     actions = [
         ("List accounts and links", lambda: list_accounts(state)),
+        ("List accounts (brief)", lambda: list_accounts(state, brief=True)),
+        ("Show one account", lambda: show_account(state, _ask_kind(),
+                                                  _ask("name"))),
         ("Add SSH/OpenVPN account", lambda: add_ssh(
-            state, input("username: ").strip(), int(input("days: ")))),
-        ("Add Xray account", lambda: add_xray(
-            state, input("protocol (vmess/vless/trojan): ").strip(),
-            input("name: ").strip(), int(input("days: ")))),
-        ("Delete account", lambda: delete(
-            state, input("kind (ssh/vmess/vless/trojan): ").strip(),
-            input("name: ").strip())),
+            state, _ask("username"), _ask_int("days", 30),
+            ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
+        ("Add Xray account", add_xray_prompt),
+        ("Trial account", trial_prompt),
+        ("Delete account", lambda: delete(state, _ask_kind(), _ask("name"))),
+        ("Renew account", lambda: renew(
+            state, _ask_kind(), _ask("name"), _ask_int("extra days", 30),
+            reset_usage=_ask("reset usage? (y/N)").lower() == "y")),
+        ("Set quota / IP limit", limits_prompt),
+        ("Unlock disabled account", lambda: unlock(
+            state, _ask_kind(), _ask("name"),
+            reset_usage=_ask("reset usage too? (y/N)").lower() == "y")),
+        ("Who is online", lambda: online(state)),
         ("Service status", service_status),
-        ("Restart services", lambda: subprocess.run(
-            ["systemctl", "restart", *SERVICES], check=True)),
+        ("System information", lambda: system_info(state)),
+        ("Restart services", restart_services),
         ("Remove expired accounts", lambda: prune(state)),
+        ("Enforce quotas and limits now", lambda: enforce(state)),
+        ("Renew TLS certificate", lambda: cert_renew(state)),
+        ("Change domain", lambda: change_domain(state, _ask("new domain"))),
+        ("Backup", lambda: backup(state, _ask("path (blank = /root/...)")
+                                   or None)),
+        ("Restore backup", lambda: state.update(restore(_ask("backup path")))),
+        ("Daily reboot settings", reboot_prompt),
+        ("Set up Telegram bot", lambda: setup_telegram()),
+        ("Check login (one kind or all)", lambda: _check_login_prompt(state)),
+        ("Check quota / limits", lambda: check_limit_report(state)),
+        ("Expired and expiring accounts", lambda: expired_report(state)),
+        ("Ports", ports_report),
+        ("Bandwidth (vnstat)", bandwidth),
+        ("Speed test", lambda: speedtest()),
+        ("Lock account", lambda: lock(state, _ask_kind(), _ask("name"))),
+        ("Kick online users", lambda: kick(
+            state, _ask("kind or all", "all"), _ask("name (blank = all)") or None)),
+        ("Speed limit", lambda: _speed_prompt(state)),
+        ("Fix TLS certificate", lambda: fix_cert(state)),
+        ("Clear cache", clear_cache),
+        ("Clear logs", clear_logs),
+        ("Autobackup settings", lambda: autobackup_settings(
+            state, _ask("enable/disable/status", "status").lower())),
+        ("Rclone backup", lambda: rclone_backup(
+            state, _ask("remote name:path (blank = stored)") or None)),
+        ("Autokill multi-login", lambda: autokill_settings(
+            _ask("enable/disable/status", "status").lower())),
+        ("Telegram bot start/stop/restart/status/remove", lambda: bot_control(
+            _ask("start/stop/restart/status/remove", "status").lower())),
+        ("Telegram notifications", lambda: bot_notification(
+            state, _ask("enable/disable/status", "status").lower())),
+        ("Cloudflare DNS record", lambda: cloudflare_dns(state)),
+        ("SlowDNS setup/status", lambda: slowdns(
+            state, _ask("setup/status", "status").lower())),
+        ("UDP status", udp_status),
+        ("Update script", lambda: update_script(
+            state, yes=_ask("download only, or type RUN to install") == "RUN")),
+        ("Uninstall vps-autoscript", uninstall_prompt),
     ]
     while True:
-        print("\nvps-autoscript")
-        for i, (label, _) in enumerate(actions, 1):
-            print(f" {i}) {label}")
-        print(" 0) Exit")
-        choice = input("choice: ").strip()
+        print(f"\nvps-autoscript  ({state['domain']})")
+        for i, (label, _fn) in enumerate(actions, 1):
+            print(f" {i:2}) {label}")
+        print("  0) Exit")
+        try:
+            choice = input("choice: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
         if choice == "0":
             return
         if choice.isdigit() and 1 <= int(choice) <= len(actions):
             try:
                 actions[int(choice) - 1][1]()
-            except (ValueError, subprocess.CalledProcessError) as exc:
+            except (ManageError, ValueError, OSError,
+                    subprocess.CalledProcessError) as exc:
                 print(f"error: {exc}")
+            except (EOFError, KeyboardInterrupt):
+                print("\ncancelled")
         else:
             print("not a valid choice")
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="menu", description=__doc__)
-    sub = parser.add_subparsers(dest="command")
-    p = sub.add_parser("add-ssh"); p.add_argument("name"); p.add_argument("days", type=int)
-    p.add_argument("--password")
-    p = sub.add_parser("add-xray"); p.add_argument("protocol"); p.add_argument("name")
-    p.add_argument("days", type=int)
-    p = sub.add_parser("delete"); p.add_argument("kind"); p.add_argument("name")
-    sub.add_parser("list")
-    sub.add_parser("status")
-    sub.add_parser("restart")
-    sub.add_parser("prune")
-    p = sub.add_parser("render"); p.add_argument("--no-restart", action="store_true")
-    p = sub.add_parser("init"); p.add_argument("domain")
-    args = parser.parse_args()
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
 
-    if os.geteuid() != 0:
+def init_state(domain, force=False):
+    if not DOMAIN_RE.match(domain or ""):
+        die(f"that does not look like a domain: {domain}")
+    if os.path.isfile(STATE_PATH) and os.path.getsize(STATE_PATH) and not force:
+        die(f"{STATE_PATH} already exists; refusing to throw its accounts "
+            f"away (use init --force, or render to keep them)")
+    state = {"version": 2, "domain": domain, "ssh": [], "xray": []}
+    # One seeded account per protocol, so the owner has working links on
+    # day one and Shadowsocks has a real user to render. They are ordinary
+    # accounts: metered, expiring, and deletable with delete <proto> admin.
+    for proto in PROTOCOLS:
+        state["xray"].append({
+            "protocol": proto, "name": "admin", "secret": new_secret(proto),
+            "expiry": expiry_date(30), **new_account_fields()})
+    save_state(state)
+    render_xray(state, restart=False)
+    return state
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="menu", description="vps-autoscript account and service manager")
+    sub = parser.add_subparsers(dest="command")
+
+    def limits(p, quota=True):
+        if quota:
+            p.add_argument("--quota-gb", type=float, default=0,
+                           help="traffic quota in GB, 0 = unlimited")
+        p.add_argument("--ip-limit", type=int, default=0,
+                       help="distinct IPs (SSH: sessions), 0 = unlimited")
+
+    p = sub.add_parser("init"); p.add_argument("domain")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("render"); p.add_argument("--no-restart",
+                                                 action="store_true")
+    p = sub.add_parser("list"); p.add_argument("--brief", action="store_true")
+    p = sub.add_parser("show"); p.add_argument("kind"); p.add_argument("name")
+    p = sub.add_parser("add-ssh"); p.add_argument("name")
+    p.add_argument("days", type=int); p.add_argument("--password")
+    limits(p, quota=False)
+    p = sub.add_parser("add-xray"); p.add_argument("protocol")
+    p.add_argument("name"); p.add_argument("days", type=int); limits(p)
+    p = sub.add_parser("trial"); p.add_argument("kind")
+    p.add_argument("days", type=int, nargs="?", default=1); limits(p)
+    p = sub.add_parser("delete"); p.add_argument("kind"); p.add_argument("name")
+    p = sub.add_parser("renew"); p.add_argument("kind"); p.add_argument("name")
+    p.add_argument("days", type=int)
+    p.add_argument("--reset-usage", action="store_true")
+    p = sub.add_parser("set-limits"); p.add_argument("kind")
+    p.add_argument("name")
+    p.add_argument("--quota-gb", type=float)
+    p.add_argument("--ip-limit", type=int)
+    p = sub.add_parser("unlock"); p.add_argument("kind"); p.add_argument("name")
+    p.add_argument("--reset-usage", action="store_true")
+    sub.add_parser("prune", aliases=["delete-expired"])
+    for name in ("enforce", "status", "restart", "cert-renew",
+                 "system-info", "ports", "bandwidth", "clear-cache",
+                 "clear-logs", "fix-cert", "udp-status"):
+        sub.add_parser(name)
+    p = sub.add_parser("online", aliases=["check-login"])
+    p.add_argument("kind", nargs="?")
+    p = sub.add_parser("check-limit", aliases=["quota"])
+    p.add_argument("kind", nargs="?")
+    p = sub.add_parser("expired", aliases=["xp"])
+    p.add_argument("--within-days", type=int, default=3)
+    p = sub.add_parser("lock"); p.add_argument("kind"); p.add_argument("name")
+    p = sub.add_parser("kick", aliases=["tendang"])
+    p.add_argument("kind", nargs="?", default="all")
+    p.add_argument("name", nargs="?")
+    p = sub.add_parser("speedtest")
+    p.add_argument("--mb", type=int, default=25)
+    p = sub.add_parser("limit-speed")
+    p.add_argument("action", choices=("set", "clear", "status", "apply"))
+    p.add_argument("mbps", type=float, nargs="?")
+    p = sub.add_parser("autobackup")
+    p.add_argument("action", choices=("enable", "disable", "status"))
+    p = sub.add_parser("rclone-backup")
+    p.add_argument("--remote"); p.add_argument("--clear-remote",
+                                               action="store_true")
+    p = sub.add_parser("autokill")
+    p.add_argument("action", choices=("enable", "disable", "status"))
+    p = sub.add_parser("bot")
+    p.add_argument("action",
+                   choices=("start", "stop", "restart", "status", "remove"))
+    p = sub.add_parser("bot-notification")
+    p.add_argument("action", choices=("enable", "disable", "status"))
+    p = sub.add_parser("cloudflare-dns")
+    p.add_argument("domain", nargs="?"); p.add_argument("--ip")
+    p.add_argument("--proxied", action="store_true")
+    p = sub.add_parser("update"); p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("slowdns")
+    p.add_argument("action", choices=("setup", "status"))
+    p.add_argument("extra", nargs=argparse.REMAINDER)
+    p = sub.add_parser("change-domain", aliases=["addhost"]); p.add_argument("domain")
+    p.add_argument("--skip-dns-check", action="store_true")
+    p.add_argument("--email")
+    p = sub.add_parser("backup"); p.add_argument("path", nargs="?")
+    p.add_argument("--auto", action="store_true",
+                   help="dated backup in the backups directory, rotated, "
+                        "rclone-copied if a remote is set (for the timer)")
+    p.add_argument("--keep", type=int, default=7)
+    p = sub.add_parser("restore"); p.add_argument("path")
+    p = sub.add_parser("reboot-settings", aliases=["autoreboot"])
+    p.add_argument("action", choices=("enable", "disable", "status"))
+    p.add_argument("--time", help="HH:MM server time")
+    p = sub.add_parser("setup-telegram")
+    p.add_argument("--admins", help="comma separated Telegram user ids; "
+                                    "the token is read from $TELEGRAM_TOKEN "
+                                    "or a hidden prompt, never from argv")
+    p = sub.add_parser("uninstall"); p.add_argument("--yes", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if not TEST_MODE and os.geteuid() != 0:
         die("run as root")
     if args.command == "init":
-        state = {"domain": args.domain, "ssh": [], "xray": []}
-        # Seed one account per protocol: an inbound with no clients at all
-        # is rejected by some Xray builds, and this gives the owner working
-        # links on day one. Delete them with: menu delete <protocol> admin
-        for proto in PROTOCOLS:
-            state["xray"].append({
-                "protocol": proto, "name": "admin",
-                "secret": (secrets.token_urlsafe(18) if proto == "trojan"
-                           else str(uuid.uuid4())),
-                "expiry": expiry_date(30),
-            })
-        save_state(state)
-        render_xray(state, restart=False)
-        return
+        init_state(args.domain, args.force)
+        return 0
+    if args.command == "restore":
+        restore(args.path)  # works before any state exists
+        return 0
     state = load_state()
-    if args.command is None:
+    command = {"check-login": "online", "quota": "check-limit",
+               "xp": "expired", "tendang": "kick",
+               "delete-expired": "prune", "addhost": "change-domain",
+               "autoreboot": "reboot-settings"}.get(args.command,
+                                                     args.command)
+    if command is None:
         interactive(state)
-    elif args.command == "add-ssh":
-        add_ssh(state, args.name, args.days, args.password)
-    elif args.command == "add-xray":
-        add_xray(state, args.protocol, args.name, args.days)
-    elif args.command == "delete":
-        delete(state, args.kind, args.name)
-    elif args.command == "list":
-        list_accounts(state)
-    elif args.command == "status":
-        service_status()
-    elif args.command == "restart":
-        subprocess.run(["systemctl", "restart", *SERVICES], check=True)
-    elif args.command == "prune":
-        prune(state)
-    elif args.command == "render":
+    elif command == "render":
         render_xray(state, restart=not args.no_restart)
+    elif command == "list":
+        list_accounts(state, brief=args.brief)
+    elif command == "show":
+        show_account(state, args.kind, args.name)
+    elif command == "add-ssh":
+        add_ssh(state, args.name, args.days, args.password, args.ip_limit)
+    elif command == "add-xray":
+        add_xray(state, args.protocol, args.name, args.days,
+                 args.quota_gb, args.ip_limit)
+    elif command == "trial":
+        trial(state, args.kind, args.days, args.quota_gb, args.ip_limit)
+    elif command == "delete":
+        delete(state, args.kind, args.name)
+    elif command == "renew":
+        renew(state, args.kind, args.name, args.days, args.reset_usage)
+    elif command == "set-limits":
+        set_limits(state, args.kind, args.name, args.quota_gb, args.ip_limit)
+    elif command == "unlock":
+        unlock(state, args.kind, args.name, args.reset_usage)
+    elif command == "prune":
+        prune(state)
+    elif command == "enforce":
+        enforce(state)
+    elif command == "online":
+        online(state, normalize_kind(args.kind) if args.kind else None)
+    elif command == "check-limit":
+        check_limit_report(state,
+                           normalize_kind(args.kind) if args.kind else None)
+    elif command == "expired":
+        expired_report(state, args.within_days)
+    elif command == "ports":
+        ports_report()
+    elif command == "bandwidth":
+        bandwidth()
+    elif command == "clear-cache":
+        clear_cache()
+    elif command == "clear-logs":
+        clear_logs()
+    elif command == "fix-cert":
+        fix_cert(state)
+    elif command == "lock":
+        lock(state, args.kind, args.name)
+    elif command == "kick":
+        kick(state, args.kind, args.name)
+    elif command == "speedtest":
+        speedtest(args.mb)
+    elif command == "limit-speed":
+        return limit_speed(state, args.action, args.mbps)
+    elif command == "autobackup":
+        autobackup_settings(state, args.action)
+    elif command == "rclone-backup":
+        rclone_backup(state, args.remote, args.clear_remote)
+    elif command == "autokill":
+        autokill_settings(args.action)
+    elif command == "bot":
+        bot_control(args.action)
+    elif command == "bot-notification":
+        bot_notification(state, args.action)
+    elif command == "cloudflare-dns":
+        cloudflare_dns(state, args.domain, args.ip, args.proxied)
+    elif command == "update":
+        update_script(state, args.yes)
+    elif command == "slowdns":
+        slowdns(state, args.action, args.extra)
+    elif command == "udp-status":
+        udp_status()
+    elif command == "status":
+        service_status()
+    elif command == "restart":
+        restart_services()
+    elif command == "cert-renew":
+        cert_renew(state)
+    elif command == "system-info":
+        system_info(state)
+    elif command == "change-domain":
+        change_domain(state, args.domain, args.skip_dns_check, args.email)
+    elif command == "backup":
+        auto_backup(state, args.keep) if args.auto else backup(state,
+                                                               args.path)
+    elif command == "reboot-settings":
+        reboot_settings(args.action, args.time)
+    elif command == "setup-telegram":
+        setup_telegram(args.admins)
+    elif command == "uninstall":
+        uninstall(state, args.yes)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except ManageError as exc:
+        sys.exit(f"error: {exc}")
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"error: command failed ({exc.returncode}): "
+                 f"{' '.join(map(str, exc.cmd))}")
+    except BrokenPipeError:
+        sys.exit(1)

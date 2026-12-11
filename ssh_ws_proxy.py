@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
-"""SSH over WebSocket / HTTP-upgrade proxy for vps-autoscript.
+"""WebSocket / HTTP-upgrade TCP proxy for vps-autoscript.
 
-Original code, standard library only. Listens on localhost; nginx
-terminates TLS on 443 and proxies /ssh-ws here.
+Original code, standard library only. Listens on localhost; HAProxy
+terminates TLS (or plain HTTP) and routes a path here with
+``send-proxy-v2``, so an optional PROXY protocol header may precede the
+HTTP request. Both PROXY v1 (text) and v2 (binary) are parsed and
+consumed when present; a connection without one still works, which
+keeps direct local testing simple.
 
-Two client styles are supported:
+The same file serves every WebSocket-fronted TCP service, chosen by
+environment (the SSH names are kept as a fallback for old units):
+
+  WS_LISTEN_HOST / WS_LISTEN_PORT     where to listen
+  WS_UPSTREAM_HOST / WS_UPSTREAM_PORT plain TCP service behind it
+
+  ssh-ws:  127.0.0.1:10015 -> 127.0.0.1:22   (OpenSSH)
+  ovpn-ws: 127.0.0.1:10012 -> 127.0.0.1:1194 (OpenVPN TCP)
+
+Two client styles are supported after the optional PROXY header:
   * real WebSocket (RFC 6455): request carries Sec-WebSocket-Key, we do
     the proper handshake and frame/unframe binary messages;
   * plain HTTP upgrade payloads used by many tunnel apps: we answer
@@ -17,24 +30,77 @@ import socket
 import struct
 import threading
 
-LISTEN = (os.environ.get("SSH_WS_LISTEN", "127.0.0.1"),
-          int(os.environ.get("SSH_WS_PORT", "10015")))
-UPSTREAM = (os.environ.get("SSH_WS_UPSTREAM", "127.0.0.1"),
-            int(os.environ.get("SSH_WS_UPSTREAM_PORT", "22")))
+
+def _setting(new_name, old_name, default):
+    return os.environ.get(new_name) or os.environ.get(old_name) or default
+
+
+LISTEN = (_setting("WS_LISTEN_HOST", "SSH_WS_LISTEN", "127.0.0.1"),
+          int(_setting("WS_LISTEN_PORT", "SSH_WS_PORT", "10015")))
+UPSTREAM = (_setting("WS_UPSTREAM_HOST", "SSH_WS_UPSTREAM", "127.0.0.1"),
+            int(_setting("WS_UPSTREAM_PORT", "SSH_WS_UPSTREAM_PORT", "22")))
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# 12-byte signature that starts every PROXY protocol v2 header.
+PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
+MAX_WS_FRAME = 4 * 1024 * 1024
 
 
 def recv_exact(sock, count, buffer=b""):
     while len(buffer) < count:
-        chunk = sock.recv(count - len(buffer))
+        chunk = sock.recv(max(4096, count - len(buffer)))
         if not chunk:
             raise ConnectionError("peer closed")
         buffer += chunk
     return buffer[:count], buffer[count:]
 
 
-def read_headers(sock):
-    data = b""
+def consume_proxy_header(sock):
+    """Consume a PROXY v1/v2 header if one is present.
+
+    Returns (description_or_None, bytes_already_read_past_the_header).
+    Anything that is not a PROXY header is handed back untouched, so
+    the caller can parse it as the start of the HTTP request.
+    """
+    # 16 bytes covers the v2 signature plus its fixed fields, the v1
+    # "PROXY " prefix, and the start of any real HTTP request line.
+    head, buffer = recv_exact(sock, 16)
+    data = head + buffer
+
+    if data.startswith(PROXY_V2_SIGNATURE):
+        version_command = data[12]
+        if version_command >> 4 != 2:
+            raise ValueError("PROXY header with unknown version")
+        family_protocol = data[13]
+        address_length = struct.unpack("!H", data[14:16])[0]
+        body, rest = recv_exact(sock, address_length, data[16:])
+        description = "proxy-v2"
+        # 0x11 = IPv4 over TCP: src, dst, src port, dst port.
+        if family_protocol == 0x11 and address_length >= 12:
+            description = ("proxy-v2 %s:%d" % (
+                socket.inet_ntoa(body[0:4]),
+                struct.unpack("!H", body[8:10])[0]))
+        elif family_protocol == 0x21 and address_length >= 36:
+            description = ("proxy-v2 [%s]:%d" % (
+                socket.inet_ntop(socket.AF_INET6, body[0:16]),
+                struct.unpack("!H", body[32:34])[0]))
+        return description, rest
+
+    if data.startswith(b"PROXY "):
+        # v1 is one CRLF-terminated line, at most 107 bytes by spec.
+        while b"\r\n" not in data:
+            if len(data) > 512:
+                raise ValueError("PROXY v1 line too long")
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("peer closed in PROXY v1 header")
+            data += chunk
+        line, rest = data.split(b"\r\n", 1)
+        return "proxy-v1 " + line.decode("latin1"), rest
+
+    return None, data
+
+
+def read_headers(sock, data=b""):
     while b"\r\n\r\n" not in data:
         chunk = sock.recv(4096)
         if not chunk:
@@ -75,6 +141,8 @@ def ws_recv(sock, buffer):
     elif length == 127:
         raw, buffer = recv_exact(sock, 8, buffer)
         length = struct.unpack("!Q", raw)[0]
+    if length > MAX_WS_FRAME:
+        raise ValueError("WebSocket frame too large")
     mask = b""
     if masked:
         mask, buffer = recv_exact(sock, 4, buffer)
@@ -115,13 +183,19 @@ def bridge_raw(client, upstream, first=b""):
 
 
 def bridge_websocket(client, upstream, buffer=b""):
+    send_lock = threading.Lock()
+
+    def send_frame(payload, opcode=0x2):
+        with send_lock:
+            ws_send(client, payload, opcode=opcode)
+
     def upstream_to_client():
         try:
             while True:
                 data = upstream.recv(65536)
                 if not data:
                     break
-                ws_send(client, data)
+                send_frame(data)
         except OSError:
             pass
         finally:
@@ -135,7 +209,7 @@ def bridge_websocket(client, upstream, buffer=b""):
             if opcode == 0x8:            # close
                 break
             if opcode == 0x9:            # ping -> pong
-                ws_send(client, payload, opcode=0xA)
+                send_frame(payload, opcode=0xA)
             elif opcode in (0x0, 0x1, 0x2):
                 upstream.sendall(payload)
     except (ConnectionError, OSError, ValueError):
@@ -149,7 +223,11 @@ def handle(client):
     upstream = None
     try:
         client.settimeout(30)
-        headers, leftover = read_headers(client)
+        # The PROXY header, when HAProxy sent one, only tells us the
+        # real client address; authentication is the upstream's job
+        # (SSH or OpenVPN login), so it is parsed and discarded here.
+        _proxy, initial = consume_proxy_header(client)
+        headers, leftover = read_headers(client, initial)
         client.settimeout(None)
         upstream = socket.create_connection(UPSTREAM, timeout=10)
         key = headers.get("sec-websocket-key")
@@ -180,7 +258,7 @@ def main():
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(LISTEN)
     server.listen(128)
-    print(f"ssh-ws listening on {LISTEN[0]}:{LISTEN[1]} -> "
+    print(f"ws-proxy listening on {LISTEN[0]}:{LISTEN[1]} -> "
           f"{UPSTREAM[0]}:{UPSTREAM[1]}", flush=True)
     while True:
         client, _ = server.accept()

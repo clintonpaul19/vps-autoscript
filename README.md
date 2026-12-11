@@ -1,24 +1,26 @@
 # vps-autoscript
 
-A clean, readable VPS tunnel installer for **Ubuntu 22.04**, written from
-scratch after watching a popular compiled autoscript fail on a fresh
-22.04.5 server while still printing "successfully installed".
+A full, readable VPS tunnel autoscript for **Ubuntu 22.04**, written from
+scratch. No script password, no licence or IP check, no phone-home, no
+compiled blobs or mystery zips. Ubuntu packages plus the official XTLS Xray
+installer; every line is in this repo to read first.
 
-No script password. No licence or IP check. No phone-home. No compiled
-blobs or mystery zips — Ubuntu packages plus the official XTLS Xray
-installer, and every line is in this repo for you to read first.
+Fail-fast throughout: one OS check (`VERSION_ID`, so 22.04.5 matches),
+non-interactive apt with correct package names, forced IPv4, DNS checked
+before TLS, ECDSA P-384 certificates, every download and config verified,
+and a final service/port verification that must pass before "complete"
+prints. It will not print success over a dead stack.
 
-> **Honesty note:** v1 has passed syntax, static and local component tests
-> (shell syntax, Python compile, WebSocket proxy bridge tests for both real
-> RFC 6455 WebSocket and plain HTTP-upgrade payloads, Xray config rendering
-> and JSON validation, account-link generation). It has **not yet been
-> test-installed on a fresh VPS**. Try it on a throwaway server first, and
-> read the log it leaves at `/var/log/vps-autoscript-install.log`.
+> **Testing note:** component, config and local integration tests pass
+> (shellcheck, HAProxy/nginx/Dante/stunnel/systemd config validation, live
+> WebSocket + PROXY-protocol tests, 67 manager tests). A real fresh-VPS
+> test install is in progress; this note will be updated with what is
+> proven end-to-end and what is not.
 
 ## Install
 
-Fresh Ubuntu 22.04 VPS, root, and a domain whose **A record already points
-at the server's IPv4** (the installer checks and stops if it does not):
+Fresh Ubuntu 22.04 VPS, root, domain A record already pointing at the
+server IPv4:
 
 ```bash
 apt-get update -y && apt-get install -y wget
@@ -27,106 +29,78 @@ chmod +x install.sh
 ./install.sh --domain vpn.example.com
 ```
 
-Optional: `--email you@example.com` for the Let's Encrypt account,
-`--skip-dns-check` if you really know better than the DNS check.
-`DOMAIN=` / `EMAIL=` environment variables work too, or it will prompt
-for the domain.
+Optional `--email`, `--skip-dns-check`. Components are fetched from this
+repo and sha256-verified against hashes pinned in `install.sh`.
+Then run `menu`.
 
-The two Python components (`manage.py`, `ssh_ws_proxy.py`) are fetched from
-this repo and **sha256-verified** against hashes pinned in `install.sh`
-before anything runs them.
+## Services and ports
 
-## What's included
+| Service | Ports |
+|---|---|
+| HAProxy TLS front | 443, 8443, 2096, 2087 — paths `/vmess` `/vless` `/trojan` `/ss` `/ssh-ws` `/ovpn-ws` |
+| HAProxy HTTP / non-TLS WS | 80, 8080, 8880 — same paths, ACME, client downloads |
+| Xray gRPC TLS (nginx) | 2053 — `vmess-grpc`, `vless-grpc`, `trojan-grpc` |
+| Shadowsocks direct | 8388 TCP/UDP, aes-256-gcm, multi-user |
+| OpenSSH | 22, 2222, 2223 (root login left as found) |
+| Dropbear | 109, 143 |
+| SSH over SSL (stunnel) | 445, 777 |
+| SOCKS5 (Dante, tunnel users only) | 1080 |
+| OpenVPN | TCP/UDP 1194, local PKI, PAM, WS at `/ovpn-ws`, .ovpn downloads under a random token path |
+| UDP gateway (udpgw protocol) | 127.0.0.1:7100, 7200, 7300 |
+| SlowDNS (iodine, optional) | 53/UDP after `menu slowdns setup` — needs a delegated NS subdomain |
+| Xray API / backends | loopback only |
 
-| Service | Ports | Notes |
-|---|---|---|
-| Xray VMess / VLESS / Trojan, WebSocket + TLS | 443 | paths `/vmess` `/vless` `/trojan`, behind nginx |
-| SSH over WebSocket | 443 | path `/ssh-ws`, real WebSocket and plain HTTP-upgrade payloads |
-| OpenSSH | 22, 2222, 2223 | root login left exactly as found |
-| Dropbear | 109, 143 | Ubuntu package, not a 2019 source build |
-| OpenVPN | TCP/UDP 1194 | PKI generated on your server, PAM username/password, client files in `/etc/vps-autoscript/clients/` |
-| nginx + Let's Encrypt | 80, 443 | ECDSA P-384, webroot renewal with reload hook |
-| vnstat, fail2ban, chrony | — | distro packages, current syntax |
-| Swap | — | 1G, `0600`, only on small VPS with none |
+Also: vnstat, fail2ban, chrony, haveged, sysstat, rclone, BBR+fq when the
+kernel offers it, swap on small VPS, UFW (22 allowed first), logrotate,
+minutely limit enforcement, daily expiry prune and autobackup, optional
+daily reboot, Telegram bot unit (off until you set it up).
 
-Account management, seeded with 30-day `admin` Xray accounts you should
-replace:
+Note: HAProxy in HTTP mode rejects bare `Upgrade: websocket` requests
+without a `Sec-WebSocket-Key` (400). Xray and apps in real WebSocket mode
+send a key and work; keyless payload apps will not work through HAProxy.
 
-```bash
-menu                                   # interactive
-menu list                              # accounts + connection links
-menu add-ssh alice 30                  # SSH/Dropbear/WS/OpenVPN user
-menu add-xray vless alice 30           # vmess | vless | trojan
-menu delete vless alice
-menu status
-menu restart
-menu prune                             # also runs daily via a timer
-```
+## Feature checklist
 
-Tunnel users get `/bin/false` as their shell and a real expiry date;
-expired SSH and Xray accounts are removed daily. The Xray config is
-rendered from one JSON state file, tested with the xray binary itself,
-and only swapped in if the binary accepts it.
+Every feature the old script listed, mapped to this repo:
 
-## Deliberately not included in v1
+- [x] HAProxy multiport, nginx, SSL/P-384 + renewal, fix cert — `install.sh`, `menu fix-cert`
+- [x] Xray VMess / VLESS / Trojan / Shadowsocks, WS TLS + non-TLS, gRPC, SS direct — `manage.py` render
+- [x] Add / delete / renew / trial SSH and every Xray protocol — `menu add-ssh/add-xray/delete/renew/trial`
+- [x] Check login per protocol, online users — `menu check-login [kind]`
+- [x] Quota + limit-IP, check limit, autokill — `menu enforce` (minutely, Xray stats API + access-log fallback, SSH session limits), `check-limit`, `set-limits`, `autokill`
+- [x] Kick users, lock/unlock accounts — `menu kick/lock/unlock`
+- [x] Expired check (xp), delete expired — `menu xp/prune` + daily timer
+- [x] Member list, links/configs — `menu list/show`
+- [x] SSH password accounts, SSHD multiport, Dropbear, SSH-WS, SSH-SSL — `install.sh`
+- [x] UDP mini 7100/7200/7300, UDP custom equivalent — original udpgw-protocol gateway (Ubuntu has no badvpn package), SS/OpenVPN UDP, `menu udp-status`
+- [x] OpenVPN TCP/UDP + WS + client downloads — local easy-rsa PKI, no dead zip
+- [x] SOCKS service — Dante 1080, PAM, tunnel group only
+- [x] SlowDNS — iodine optional setup (not dnstt; needs NS delegation, off by default)
+- [x] Telegram bot panel, bot notifications, bot backup, restart/stop bot — `telegram_bot.py` under systemd (not pm2), `menu setup-telegram/bot/bot-notification`; your own token, admin-only
+- [x] Change domain / addhost, Cloudflare DNS helper — `menu change-domain/cloudflare-dns` (your token, never stored)
+- [x] Backup / restore / autobackup / rclone — `menu backup/restore/autobackup/rclone-backup`, daily timer, rotation
+- [x] Autoreboot — `menu autoreboot` (timer, off by default)
+- [x] Bandwidth, speedtest, system info, ports — `menu bandwidth/speedtest/system-info/ports`
+- [x] Clear cache, clear logs / logclean — `menu clear-cache/clear-logs` + logrotate
+- [x] Limit speed — `menu limit-speed` (tc HTB, whole interface; replaces wondershaper)
+- [x] Restart services, update script, uninstall — `menu restart/update/uninstall --yes`
+- [x] vnstat, fail2ban, BBR, swap, banner, cron/timers, netfilter persistence (UFW + NAT units)
 
-Shipping broken units is how the script that inspired this one ended up
-with six failed services. These are omitted until they can be done
-correctly, not faked:
+Named equivalents, not copies: NoobzVPN is a proprietary zip — the UDP
+gateway + SS/OpenVPN UDP cover UDP tunnelling. pm2 is replaced by systemd.
+Squid HTTP proxy is not shipped; authenticated SOCKS5 is. Opaque old
+helpers are covered by the menu, `system-info` and `ports`.
 
-- **HAProxy** — nginx terminates TLS and routes every WebSocket path
-  itself. Extra front ports (8443/2096/2087) added a daemon and a failure
-  mode, not a feature.
-- **Quota / limit-IP enforcement** — the observed build downloaded a
-  0-byte binary and a `ProjectAfter=` typo. Real per-user quota needs
-  Xray stats plumbing; planned, not present.
-- **udp-mini / badvpn, Shadowsocks, Telegram bot, rclone backup, daily
-  reboot, speedtest/lolcat decoration.**
+## Accounts and limits
 
-## Errors this design fixes
+`menu` is a numbered interactive menu; everything is also a subcommand,
+e.g. `menu add-xray vless alice 30 --quota-gb 100 --ip-limit 2`,
+`menu add-ssh bob 30`, `menu trial vmess`, `menu check-limit`.
+Quota is cumulative across Xray restarts (delta accounting); over-quota,
+over-IP-limit or expired accounts are disabled with a reason and can be
+unlocked/renewed. Tunnel users have `/bin/false`. Seeded 30-day `admin`
+Xray accounts should be deleted or replaced.
 
-Each of these was observed breaking a compiled autoscript on Ubuntu
-22.04.5; each is addressed here by design:
+## Licence
 
-1. **TLS never issued** — acme.sh refused `--keylength ec-256`, the script
-   never checked, and nginx/HAProxy died on a missing/0-byte certificate.
-   Here: certbot ECDSA P-384, issuance result and non-empty cert/key are
-   checked, install stops if they are not there.
-2. **OS check rejected 22.04.5 mid-install** — a second check compared the
-   pretty name, exited, and no Xray config was ever written. Here: one
-   check, `ID` + `VERSION_ID` from `/etc/os-release`, clean refusal on
-   anything but Ubuntu 22.04.
-3. **Dead downloads** — an OpenVPN zip returned 404, a limit-IP binary was
-   0 bytes, both installed anyway. Here: OpenVPN PKI is generated locally,
-   components are hash-verified, the Xray installer download is checked.
-4. **Wrong package names** — `python` and `chronyd` do not exist on 22.04
-   and took a whole apt transaction down with them. Here: `python3`,
-   `chrony`.
-5. **Undefined functions and unit typos** — calls to functions that do not
-   exist, `ProjectAfter=` in systemd units. Here: small, tested, readable
-   code; `bash -n` clean.
-6. **IPv6 detection on a dual-stack VPS** — links and checks built from the
-   wrong address. Here: IPv4 is forced and validated, and the domain's A
-   record is checked against it.
-7. **Interactive blockers** — an apt prompt without `-y`, full-screen
-   needrestart dialogs after a surprise kernel upgrade, timezone silently
-   changed. Here: `DEBIAN_FRONTEND=noninteractive`, needrestart list-only,
-   no full upgrade, timezone untouched.
-8. **Zero error handling** — success printed over six failed units. Here:
-   `set -Eeuo pipefail`, an error trap that names the failing line, and a
-   final service-and-port verification that must pass before the word
-   "complete" appears.
-
-## Notes
-
-- Re-running `install.sh` keeps existing accounts and updates the domain.
-- No firewall is enabled for you — if your provider has one, open
-  22, 80, 109, 143, 443, 1194 (TCP+UDP), 2222, 2223.
-- Password authentication is on because tunnel accounts need it;
-  fail2ban watches sshd. Consider key-only root login once you are set up.
-- Uninstall is manual for now: stop/disable `ssh-ws`,
-  `vps-autoscript-nat`, `vps-autoscript-prune.timer`, the OpenVPN units
-  and `xray`; remove `/etc/vps-autoscript`, `/usr/local/lib/vps-autoscript`,
-  the nginx site, the sshd drop-in, and the tunnel users. On a disposable
-  VPS, rebuilding is honestly faster.
-- No licence file yet — that choice belongs to the repo owner.
+No licence file yet — the repo owner has not chosen one.
