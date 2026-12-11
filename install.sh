@@ -1035,14 +1035,17 @@ EOF
 
 # --- OpenVPN: PKI generated locally, PAM username/password auth -----------
 log "Setting up OpenVPN TCP/UDP 1194 with a local PKI"
-if [[ ! -s "$STATE_DIR/pki/pki/ca.crt" ]]; then
+if [[ ! -s "$STATE_DIR/pki/pki/ca.crt" || ! -s "$STATE_DIR/pki/pki/issued/server.crt" \
+        || ! -s "$STATE_DIR/pki/pki/private/server.key" || ! -s "$STATE_DIR/pki/ta.key" ]]; then
     rm -rf "$STATE_DIR/pki"
     make-cadir "$STATE_DIR/pki"
     (
         cd "$STATE_DIR/pki"
-        export EASYRSA_BATCH=1 EASYRSA_REQ_CN="vps-autoscript"
+        export EASYRSA_BATCH=1
         ./easyrsa init-pki
-        ./easyrsa build-ca nopass
+        # CN only for the CA: Easy-RSA 3.1 (24.04) refuses an external
+        # commonName on build-server-full, whose CN is the name given.
+        EASYRSA_REQ_CN="vps-autoscript" ./easyrsa build-ca nopass
         ./easyrsa build-server-full server nopass
     )
     openvpn --genkey secret "$STATE_DIR/pki/ta.key"
