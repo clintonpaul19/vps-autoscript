@@ -66,7 +66,9 @@ login, member list, quota and limits, lock, kick, expired accounts.
 - **UDP gateway** (udpgw) and **SOCKS5**.
 - **Accounts** — you choose the username and password. Quota, IP/device
   limits, expiry, trial accounts, online users. SSH GB quota is real:
-  per-session socket traffic, enforced within about a second.
+  per-session socket traffic, enforced within about a second. Raising a
+  maxed account's quota (or renewing an expired one) switches it back
+  on by itself; Telegram cards have Refresh, Unlock and Lock.
 - **Banner Message** — coloured SSH welcome/rules banner by default,
   HTML so DarkTunnel / HTTP Injector show every rule on its own line
   (plain text for terminal SSH). View, edit, reset, enable or disable

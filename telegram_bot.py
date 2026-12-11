@@ -240,6 +240,7 @@ def _proto(value):
 class Panel:
     def __init__(self, mg=None):
         self.mg = mg if mg is not None else load_manage()
+        self.toast = None
 
     def state(self):
         return self.mg.load_state()
@@ -261,6 +262,15 @@ class Panel:
         with contextlib.redirect_stdout(buffer):
             result = fn(*args, **kwargs)
         return result, buffer.getvalue()
+
+    @staticmethod
+    def _notices(text):
+        """manage.py lines the operator must see: an account brought
+        back by raising its quota, or why it is still disabled."""
+        keep = ("re-enabled ", "still disabled", "warning:")
+        return [("✅ " if line.startswith("re-enabled ") else "🟡 ")
+                + esc(line) for line in (text or "").splitlines()
+                if line.strip().startswith(keep)]
 
     # -- dashboard -------------------------------------------------------
 
@@ -635,7 +645,8 @@ class Panel:
 
     # -- cards ---------------------------------------------------------------
 
-    def card(self, proto, acct, state=None, password=None, created=False):
+    def card(self, proto, acct, state=None, password=None, created=False,
+             notices=None, updated=False):
         mg = self.mg
         state = state or self.state()
         domain = state["domain"]
@@ -644,6 +655,8 @@ class Panel:
                  f"<b>{esc(TITLES[proto])} account"
                  + (" created" if created else "") + "</b>", "",
                  f"👤 Username <code>{esc(acct['name'])}</code>"]
+        if notices:
+            lines[1:1] = [""] + list(notices)
         links = []
         if proto in ("ssh", "openvpn", "dnstt"):
             lines.append("🔑 Password " + (f"<code>{esc(password)}</code>"
@@ -720,22 +733,65 @@ class Panel:
         if proto in ("ssh", "dnstt", "openvpn"):
             lines.append("<i>SSH traffic only; OpenVPN/SOCKS5 excluded.</i>")
         lines.append(f"📌 Status <b>{esc(mg._status_text(acct))}</b>")
+        if updated:
+            lines.append(f"🕐 Updated {datetime.datetime.now():%H:%M:%S}")
         for label, link in links:
             lines += ["", f"<b>{esc(label)}</b>", f"<code>{esc(link)}</code>"]
         name = acct["name"]
         rows = []
         if proto == "dnstt" and not state.get("dnstt", {}).get("enabled"):
             rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")])
-        rows += [[btn("♻️ Renew", f"ren|{proto}|{name}"),
-                 btn("🗑 Delete", f"del|{proto}|{name}")],
-                [btn("🗂 Accounts", f"list|{proto}|0|show"),
-                 btn("⬅️ Back", f"p|{proto}")]]
+        rows.append([btn("🔄 Refresh", f"ref|{proto}|{name}"),
+                     btn("📊 Quota / limit", f"lim|{proto}|{name}")])
+        if acct.get("disabled"):
+            rows.append([btn("🔓 Unlock", f"unl|{proto}|{name}"),
+                         btn("♻️ Renew", f"ren|{proto}|{name}")])
+            rows.append([btn("🧹 Unlock + reset usage",
+                             f"unr|{proto}|{name}")])
+        else:
+            rows.append([btn("♻️ Renew", f"ren|{proto}|{name}"),
+                         btn("🔒 Lock", f"lok|{proto}|{name}")])
+        rows += [[btn("🗑 Delete", f"del|{proto}|{name}"),
+                 btn("🗂 Accounts", f"list|{proto}|0|show")],
+                [btn("⬅️ Back", f"p|{proto}")]]
         return fit(lines), kb(*rows)
 
-    def show_screen(self, proto, name):
-        state = self.state()
+    def show_screen(self, proto, name, notices=None, state=None,
+                    updated=False):
+        state = state or self.state()
         acct = self.mg.find_account(state, PROTOCOLS[proto][1], name)
-        return self.card(proto, acct, state)
+        return self.card(proto, acct, state, notices=notices,
+                         updated=updated)
+
+    def do_refresh(self, proto, name):
+        # Sample first (SSH sockets / the locked enforce run, exactly
+        # what the timers do, so nothing counts twice), then re-read.
+        try:
+            state = self.mg.refresh_usage(PROTOCOLS[proto][1])
+        except Exception:
+            state = self.state()   # a dead daemon still shows last state
+        self.toast = "Quota refreshed"
+        return self.show_screen(proto, name, state=state, updated=True)
+
+    def do_unlock(self, proto, name, reset_usage=False):
+        state = self.state()
+        _acct, text = self._capture(self.mg.unlock, state,
+                                    PROTOCOLS[proto][1], name,
+                                    reset_usage=reset_usage)
+        note = "✅ Unlocked" + (" · usage reset" if reset_usage else "")
+        return self.show_screen(proto, name,
+                                notices=[note] + self._notices(text))
+
+    def lock_confirm(self, proto, name):
+        return (f"🔒 <b>Lock {esc(TITLES[proto])} account?</b>\n\n"
+                f"<code>{esc(name)}</code>\n"
+                "<i>Live sessions drop now. Unlock brings it back.</i>",
+                kb([btn("🔒 Yes, lock", f"lokyes|{proto}|{name}")],
+                   [btn("⬅️ Cancel", f"show|{proto}|{name}")]))
+
+    def do_lock(self, proto, name):
+        self._quiet(self.mg.lock, self.state(), PROTOCOLS[proto][1], name)
+        return self.show_screen(proto, name, notices=["🔒 Locked"])
 
     def _dnstt_proposed(self, state):
         info = state.get("dnstt", {})
@@ -957,9 +1013,9 @@ class Panel:
 
     def do_renew(self, proto, name, days):
         state = self.state()
-        acct = self._quiet(self.mg.renew, state, PROTOCOLS[proto][1],
-                           name, days)
-        return self.card(proto, acct, state)
+        acct, text = self._capture(self.mg.renew, state,
+                                   PROTOCOLS[proto][1], name, days)
+        return self.card(proto, acct, state, notices=self._notices(text))
 
     # -- conversational flows ------------------------------------------------
 
@@ -1067,10 +1123,12 @@ class Panel:
             except Exception as exc:
                 return self.flow_screen(flow, str(exc)), False
             state = self.state()
-            self._quiet(self.mg.set_limits, state, PROTOCOLS[proto][1],
-                        flow["name"], quota_gb=flow["data"]["quota"],
-                        ip_limit=limit)
-            return self.show_screen(proto, flow["name"]), True
+            _acct, text = self._capture(
+                self.mg.set_limits, state, PROTOCOLS[proto][1],
+                flow["name"], quota_gb=flow["data"]["quota"],
+                ip_limit=limit)
+            return self.show_screen(proto, flow["name"],
+                                    notices=self._notices(text)), True
         if flow["type"] == "dnstt_setup":
             value = text.strip().lower().rstrip(".")
             if not self.mg.DOMAIN_RE.match(value):
@@ -1284,6 +1342,16 @@ class Panel:
             flow = {"type": "limits", "proto": proto, "name": parts[2],
                     "step": 0, "data": {}}
             return self.flow_screen(flow), flow, False
+        if action == "ref":
+            return self.do_refresh(proto, parts[2]), None, False
+        if action == "unl":
+            return self.do_unlock(proto, parts[2]), None, False
+        if action == "unr":
+            return self.do_unlock(proto, parts[2], True), None, False
+        if action == "lok":
+            return self.lock_confirm(proto, parts[2]), None, False
+        if action == "lokyes":
+            return self.do_lock(proto, parts[2]), None, False
         if action == "ren":
             flow = {"type": "renew", "proto": proto, "name": parts[2],
                     "step": 0, "data": {}}
@@ -1351,15 +1419,23 @@ class Telegram:
                 return
             message = callback.get("message") or {}
             chat_id = (message.get("chat") or {}).get("id")
-            self.call("answerCallbackQuery",
-                      {"callback_query_id": callback.get("id")})
             if chat_id is None:
+                self.call("answerCallbackQuery",
+                          {"callback_query_id": callback.get("id")})
                 return
+            self.panel.toast = None
             try:
                 screen, flow, clear = self.panel.handle_callback(
                     callback.get("data"))
             except Exception as exc:
                 screen, flow, clear = self.error_screen(exc), None, True
+            # Answered after the work so Refresh can toast; an unchanged
+            # card is swallowed in edit(), so the toast is the feedback.
+            answer = {"callback_query_id": callback.get("id")}
+            if self.panel.toast:
+                answer["text"] = self.panel.toast
+            with contextlib.suppress(Exception):
+                self.call("answerCallbackQuery", answer)
             key = (chat_id, sender)
             if clear:
                 self.flows.pop(key, None)

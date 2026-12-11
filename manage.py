@@ -2101,24 +2101,87 @@ def delete(state, kind, name):
     print(f"deleted {kind} {name}")
 
 
+def _over_quota(acct):
+    return bool(acct.get("quota_bytes")
+                and int(acct.get("used_bytes") or 0) >= acct["quota_bytes"])
+
+
+def _disabled_kind(acct):
+    """quota / expired / ip / manual / legacy, from the stored reason.
+
+    Every disable path writes disabled_reason; an empty or unknown one
+    is a legacy account from before reasons were kept."""
+    reason = (acct.get("disabled_reason") or "").strip().lower()
+    if reason.startswith("locked by operator"):
+        return "manual"
+    if reason.startswith("ip limit"):
+        return "ip"
+    if "quota used" in reason:
+        return "quota"
+    if reason.startswith("expired"):
+        return "expired"
+    return "legacy"
+
+
+def _auto_reenable(kind, acct, was_over_quota=False, was_expired=False,
+                   ip_limit_raised=False):
+    """Clear a disable whose cause the operator has just fixed.
+
+    Raising the quota above usage (or to unlimited), resetting usage or
+    renewing past the expiry must bring the account back by itself --
+    nobody should have to SSH in to unlock what they already fixed.
+    A manual lock is never undone here, an IP-limit disable only when
+    that limit was actually raised, and nothing comes back while it is
+    still expired or still over quota. Legacy disables with no reason
+    are healed when they were over quota or expired and now are not.
+    Returns a line to show the operator, or None. State only: the
+    caller saves and re-renders / unlocks the system user."""
+    if not acct.get("disabled"):
+        return None
+    why = _disabled_kind(acct)
+    reason = acct.get("disabled_reason") or "no reason recorded"
+    if why == "manual" or (why == "ip" and not ip_limit_raised):
+        return f"still disabled ({reason}); unlock it explicitly"
+    if is_expired(acct):
+        return f"still disabled ({reason}); it is also expired"
+    if _over_quota(acct):
+        return f"still disabled ({reason}); it is still over quota"
+    if why == "legacy" and not (was_over_quota or was_expired):
+        return f"still disabled ({reason}); unlock it explicitly"
+    acct["disabled"] = False
+    acct["disabled_reason"] = ""
+    return f"re-enabled {kind} {acct['name']} (was disabled: {reason})"
+
+
+def _apply_account_change(state, kind, acct):
+    """Push one account's enabled state to its daemon."""
+    if kind == "ssh":
+        system_run(["usermod", "-L" if acct.get("disabled") else "-U",
+                    acct["name"]], check=False)
+    elif kind == "hysteria":
+        render_hysteria(state)
+    else:
+        render_xray(state)
+
+
 def renew(state, kind, name, days, reset_usage=False):
     kind = normalize_kind(kind)
     acct = find_account(state, kind, name)
     # Renewing early keeps the days already paid for; renewing late starts
     # from today rather than from a date in the past.
+    was_over, was_exp = _over_quota(acct), is_expired(acct)
     start = max(datetime.date.today(),
                 datetime.date.fromisoformat(acct["expiry"]))
     acct["expiry"] = expiry_date(days, start=start)
-    acct["disabled"] = False
-    acct["disabled_reason"] = ""
     if reset_usage:
         acct["used_bytes"] = 0
         # last_counter is deliberately kept: it is the Xray counter value
         # already accounted for, so the next delta starts from there.
         # Hysteria counters are read with clear=1 and have no such value.
+    note = _auto_reenable(kind, acct, was_over, was_exp)
     if kind == "ssh":
         system_run(["usermod", "-e", acct["expiry"], name], check=False)
-        system_run(["usermod", "-U", name], check=False)
+        _apply_account_change(state, kind, acct)
         save_state(state)
         show_ssh(state, acct)
     elif kind == "hysteria":
@@ -2129,6 +2192,8 @@ def renew(state, kind, name, days, reset_usage=False):
         save_state(state)
         render_xray(state)
         show_xray(state, acct)
+    if note:
+        print(note)
     return acct
 
 
@@ -2137,15 +2202,29 @@ def set_limits(state, kind, name, quota_gb=None, ip_limit=None):
     if quota_gb is None and ip_limit is None:
         die("give --quota-gb and/or --ip-limit (0 means unlimited)")
     acct = find_account(state, kind, name)
+    was_over, was_exp = _over_quota(acct), is_expired(acct)
+    old_limit = int(acct.get("ip_limit") or 0)
     if quota_gb is not None:
         acct["quota_bytes"] = gb_to_bytes(quota_gb)
+    ip_raised = False
     if ip_limit is not None:
         acct["ip_limit"] = check_limit(ip_limit)
+        ip_raised = bool(old_limit and (not acct["ip_limit"]
+                                        or acct["ip_limit"] > old_limit))
+    was_disabled = bool(acct.get("disabled"))
+    note = _auto_reenable(kind, acct, was_over, was_exp, ip_raised)
     save_state(state)
+    if was_disabled and not acct.get("disabled"):
+        # Back on now, not at the next timer tick: unlock the system
+        # user / re-render the daemon that dropped the account.
+        _apply_account_change(state, kind, acct)
     print(account_line(kind, acct))
+    if note:
+        print(note)
     if kind == "hysteria" and ip_limit is not None:
         print("the Hysteria limit counts connected devices, not IPs")
-    print("limits apply at the next enforce run (within a minute)")
+    if not was_disabled or acct.get("disabled"):
+        print("limits apply at the next enforce run (within a minute)")
     return acct
 
 
@@ -2164,10 +2243,12 @@ def unlock(state, kind, name, reset_usage=False):
     else:
         render_xray(state)
     print(account_line(kind, acct))
-    if (acct.get("quota_bytes")
-            and acct["used_bytes"] >= acct["quota_bytes"]):
+    if _over_quota(acct):
         print("warning: still over quota, so enforce will disable it again; "
               "use unlock --reset-usage or raise the quota")
+    if is_expired(acct):
+        print(f"warning: expired {acct['expiry']}, so it cannot log in "
+              "until renewed")
     return acct
 
 
@@ -3089,6 +3170,38 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
     if not quiet:
         print("\n".join(actions) if actions else "nothing to enforce")
     return actions
+
+
+def enforce_locked(quiet=False, sync=None):
+    """enforce() under a lock, on freshly loaded state.
+
+    The 15-second timer, the menu and a Telegram Refresh tap can all
+    sample usage; Xray counters are delta-folded and Hysteria traffic
+    is read with clear=1, so two samplers at once could each hold a
+    delta the other then overwrites. One lock, state reloaded inside
+    it, means every reading lands exactly once."""
+    os.makedirs(os.path.dirname(STATE_PATH) or ".", exist_ok=True)
+    with open(STATE_PATH + ".enforce.lock", "a+") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        state = load_state()
+        actions = enforce(state, quiet=quiet)
+        if sync is not None:
+            sync.clear()
+            sync.update(state)
+        return state, actions
+
+
+def refresh_usage(kind):
+    """Sample the latest usage now and return fresh state.
+
+    SSH sockets are sampled under the accounting lock (the watcher
+    already does this every second, so this just closes the last
+    fraction); Xray/Hysteria go through the locked enforce run, the
+    same code the timer uses, so nothing is counted twice and an
+    account that just maxed its quota is disabled on the spot."""
+    if normalize_kind(kind) == "ssh":
+        return account_ssh_traffic()[0]
+    return enforce_locked(quiet=True)[0]
 
 
 def openvpn_clients():
@@ -5263,7 +5376,7 @@ def _accounts_menu(state):
         ("Check quota / limits", "", lambda: check_limit_report(state)),
         ("Expired / expiring", "", lambda: expired_report(state)),
         ("Remove expired", "", lambda: prune(state)),
-        ("Enforce limits now", "quota/IP/devices", lambda: enforce(state)),
+        ("Enforce limits now", "quota/IP/devices", lambda: enforce_locked(sync=state)),
         ("Kick online users", "", lambda: kick(
             state, _ask("kind or all", "all"),
             _ask("username (blank = all)") or None)),
@@ -5639,7 +5752,7 @@ def main(argv=None):
     elif command == "prune":
         prune(state)
     elif command == "enforce":
-        enforce(state)
+        enforce_locked()
     elif command == "watch-sessions":
         watch_sessions()
     elif command == "openvpn-client-connect":
