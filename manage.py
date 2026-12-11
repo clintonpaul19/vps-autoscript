@@ -98,7 +98,7 @@ SLOWDNS_SETUP = os.environ.get(
     "/usr/local/lib/vps-autoscript/slowdns-setup.sh")
 REPO_RAW = os.environ.get(
     "VPS_AUTOSCRIPT_RAW",
-    "https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main")
+    "https://raw.githubusercontent.com/techclin/vps-autoscript/main")
 OPENVPN_STATUS_LOGS = os.environ.get(
     "VPS_AUTOSCRIPT_OPENVPN_STATUS",
     "/var/log/openvpn-tcp-status.log,/var/log/openvpn-udp-status.log").split(",")

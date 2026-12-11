@@ -84,7 +84,7 @@ login, member list, quota and limits, lock, kick, expired accounts.
 Copy, paste, done. Nothing to edit — the installer asks for your domain:
 
 ```bash
-apt-get update -y && apt-get install -y wget && wget -O install.sh https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main/install.sh && chmod +x install.sh && ./install.sh
+apt-get update -y && apt-get install -y wget && wget -O install.sh https://raw.githubusercontent.com/techclin/vps-autoscript/main/install.sh && chmod +x install.sh && ./install.sh
 ```
 
 When it finishes, type:
