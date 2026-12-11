@@ -2184,6 +2184,26 @@ def enforce_ssh(state, sessions=None):
     return actions
 
 
+def watch_sessions():
+    """Kill excess SSH sessions within about a second of login.
+
+    Dropbear has no per-user session limit and no PAM in this build, and
+    the username only exists inside the encrypted SSH handshake, so no
+    proxy in front of it can refuse a login before auth. The closest
+    honest equivalent is watching continuously: as soon as an account
+    is over its limit, the newest sessions are terminated, long before
+    they can carry useful traffic. A space frees the moment an existing
+    session disconnects.
+    """
+    while True:
+        try:
+            for action in enforce_ssh(load_state()):
+                print(action, flush=True)
+        except Exception as exc:  # keep watching through a state rewrite
+            print(f"watch-sessions: {exc}", flush=True)
+        time.sleep(1)
+
+
 def enforce(state, counters=None, log_seen=None, sessions=None,
             check_ips=True, quiet=False, hysteria_traffic=None,
             hysteria_devices=None):
@@ -4571,7 +4591,7 @@ def build_parser():
     sub.add_parser("prune", aliases=["delete-expired"])
     for name in ("enforce", "status", "restart", "cert-renew",
                  "system-info", "ports", "bandwidth", "clear-cache",
-                 "clear-logs", "fix-cert", "udp-status"):
+                 "clear-logs", "fix-cert", "udp-status", "watch-sessions"):
         sub.add_parser(name)
     p = sub.add_parser("online", aliases=["check-login"])
     p.add_argument("kind", nargs="?")
@@ -4683,6 +4703,8 @@ def main(argv=None):
         prune(state)
     elif command == "enforce":
         enforce(state)
+    elif command == "watch-sessions":
+        watch_sessions()
     elif command == "online":
         online(state, normalize_kind(args.kind) if args.kind else None)
     elif command == "check-limit":
