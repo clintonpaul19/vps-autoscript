@@ -365,16 +365,21 @@ sshd -t
 if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
     log "SSH is socket-activated; switching to the ssh service for 22/2222/2223"
     systemctl disable ssh.socket
-    systemctl enable ssh
     systemctl stop ssh.socket
-    if ! systemctl restart ssh; then
-        warn "ssh service would not start; restoring ssh.socket"
-        systemctl enable --now ssh.socket || true
-        die "could not switch SSH from socket activation; socket restored, see: journalctl -u ssh"
-    fi
-else
-    systemctl enable ssh >/dev/null 2>&1 || true
-    systemctl restart ssh
+fi
+systemctl enable ssh >/dev/null 2>&1 || true
+# Stop, then clear any orphan listener: the socket-activated sshd on
+# 24.04 survives a service restart (KillMode=process, and it is no
+# longer the main pid) and keeps port 22 on the old config while the
+# new sshd takes 2222/2223 -- proven live. Session children are
+# "sshd: user@...", never "[listener]", so logged-in sessions survive.
+systemctl stop ssh || true
+pkill -f 'sshd.*\[listener\]' || true
+sleep 1
+if ! systemctl start ssh; then
+    warn "ssh service would not start; restoring ssh.socket"
+    systemctl enable --now ssh.socket || true
+    die "could not start SSH; socket restored, see: journalctl -u ssh"
 fi
 
 # --- Dropbear: distro package, not an old source build ---------------------
