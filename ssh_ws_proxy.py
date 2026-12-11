@@ -21,11 +21,15 @@ Two client styles are supported after the optional PROXY header:
   * real WebSocket (RFC 6455): request carries Sec-WebSocket-Key, we do
     the proper handshake and frame/unframe binary messages;
   * plain HTTP upgrade payloads used by many tunnel apps: we answer
-    101 and then bridge raw TCP.
+    101 and then bridge raw TCP. Extra header blocks pipelined behind
+    the first are absorbed too, so a multi-block payload that happens
+    to start on /ssh-ws or /ovpn-ws still works; every other path goes
+    to ssh_payload_proxy.py, which takes any payload at all.
 """
 import base64
 import hashlib
 import os
+import re
 import socket
 import struct
 import threading
@@ -100,21 +104,66 @@ def consume_proxy_header(sock):
     return None, data
 
 
+def _block_end(data):
+    """(end of the first header block, start of what follows) or None."""
+    crlf = data.find(b"\r\n\r\n")
+    lf = data.find(b"\n\n")
+    if crlf >= 0 and (lf < 0 or crlf <= lf):
+        return crlf, crlf + 4
+    if lf >= 0:
+        return lf, lf + 2
+    return None
+
+
 def read_headers(sock, data=b""):
-    while b"\r\n\r\n" not in data:
+    while _block_end(data) is None:
         chunk = sock.recv(4096)
         if not chunk:
             raise ConnectionError("peer closed during handshake")
         data += chunk
         if len(data) > 65536:
             raise ValueError("handshake too large")
-    head, leftover = data.split(b"\r\n\r\n", 1)
+    head_end, rest = _block_end(data)
+    head, leftover = data[:head_end], data[rest:]
     headers = {}
-    for line in head.split(b"\r\n")[1:]:
+    for line in head.replace(b"\r\n", b"\n").split(b"\n")[1:]:
         if b":" in line:
             key, value = line.split(b":", 1)
             headers[key.strip().lower().decode("latin1")] = value.strip().decode("latin1")
     return headers, leftover
+
+
+# A further request line behind the first block: any method token, a
+# target, and usually a version. SSH banners and OpenVPN's binary
+# length prefix do not match it, which is the whole point.
+REQUEST_LINE_RE = re.compile(
+    rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+ [^ \r\n]+"
+    rb"(?: HTTP/[0-9.]+)?\r?\n")
+
+
+def absorb_extra_blocks(sock, data):
+    """Drop header blocks pipelined behind the first, keep the rest.
+
+    Keyless payloads only (a real WebSocket's leftover is frames). Waits
+    briefly for blocks still in flight, then strips whole blocks that
+    start with a request line; anything else -- an SSH banner, OpenVPN
+    bytes -- is handed back untouched.
+    """
+    sock.settimeout(0.4)
+    try:
+        while len(data) <= 65536 and not data.startswith(b"SSH-"):
+            chunk = sock.recv(16384)
+            if not chunk:
+                break
+            data += chunk
+    except (socket.timeout, TimeoutError):
+        pass
+    while REQUEST_LINE_RE.match(data):
+        end = _block_end(data)
+        if end is None:
+            break
+        data = data[end[1]:]
+    return data
 
 
 def ws_send(sock, payload, opcode=0x2):
@@ -241,6 +290,8 @@ def handle(client):
                 f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
             bridge_websocket(client, upstream, leftover)
         else:
+            leftover = absorb_extra_blocks(client, leftover)
+            client.settimeout(None)
             client.sendall(b"HTTP/1.1 101 Switching Protocols\r\n"
                            b"Upgrade: websocket\r\n"
                            b"Connection: Upgrade\r\n\r\n")

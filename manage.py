@@ -10,17 +10,27 @@ with VPS_AUTOSCRIPT_NO_GEO=1.
 
 Layout this file expects (created by install.sh):
 
-  HAProxy  TLS 443/8443/2096/2087 and HTTP 80/8080/8880, routing by path
-           with PROXY protocol v2 to the loopback Xray WebSocket inbounds
-           (/vmess 10001, /vless 10002, /trojan 10003, /ss 10004), the
-           SSH/OpenVPN WebSocket proxies (/ssh-ws 10015, /ovpn-ws 10012),
-           and everything else to nginx on 127.0.0.1:10080.
+  HAProxy  TCP mode, TLS 443/8443/2096/2087 and HTTP 80/8080/8880. The
+           reserved paths are recognised from the first request line and
+           routed with PROXY protocol v2 to the loopback Xray WebSocket
+           inbounds (/vmess 10001, /vless 10002, /trojan 10003, /ss
+           10004) and the SSH/OpenVPN WebSocket proxies (/ssh-ws 10015,
+           /ovpn-ws 10012); ACME and the tokenised downloads go to nginx
+           on 127.0.0.1:10080, and every other payload, however malformed
+           or pipelined, goes to the SSH payload proxy on 10016, which
+           answers one 101 and bridges OpenSSH.
   nginx    gRPC over TLS on 2053 (/vmess-grpc 10005, /vless-grpc 10006,
            /trojan-grpc 10007), ACME webroot and client downloads.
   Xray     the inbounds above, Shadowsocks direct on 8388 (TCP/UDP), and
            a loopback StatsService API on 127.0.0.1:10085.
   SSH      OpenSSH 22/2222/2223, Dropbear 109/143, stunnel 445/777,
            OpenVPN TCP/UDP 1194, badvpn-udpgw on 127.0.0.1:7100/7200/7300.
+  Hysteria Hysteria2 (QUIC) direct on UDP 443, UDP 20000-30000 redirected
+           to 443 for port hopping, and a UDP 53 multiplexer sending
+           non-DNS traffic to Hysteria and DNSTT TXT queries for the
+           delegated zone to dnstt-server on 127.0.0.1:10053, whose
+           upstream is SSH on 127.0.0.1:22. Hysteria's stats API is
+           loopback-only on 127.0.0.1:10014.
 
 Environment overrides (used by the local tests, harmless in production):
 VPS_AUTOSCRIPT_STATE, VPS_AUTOSCRIPT_XRAY_CONFIG, VPS_AUTOSCRIPT_XRAY_BIN,
@@ -87,8 +97,28 @@ OPENVPN_STATUS_LOGS = os.environ.get(
     "/var/log/openvpn-tcp-status.log,/var/log/openvpn-udp-status.log").split(",")
 OPENVPN_SERVER_DIR = os.environ.get("VPS_AUTOSCRIPT_OPENVPN_DIR",
                                     "/etc/openvpn/server")
+LIB_DIR = os.environ.get("VPS_AUTOSCRIPT_LIB_DIR",
+                         "/usr/local/lib/vps-autoscript")
+HYSTERIA_CONFIG = os.environ.get("VPS_AUTOSCRIPT_HYSTERIA_CONFIG",
+                                 f"{ETC_DIR}/hysteria.yaml")
+HYSTERIA_BIN = os.environ.get("VPS_AUTOSCRIPT_HYSTERIA_BIN",
+                              f"{LIB_DIR}/hysteria")
+HYSTERIA_UNIT = "vps-autoscript-hysteria"
+HYSTERIA_STATS = os.environ.get("VPS_AUTOSCRIPT_HYSTERIA_STATS",
+                                "127.0.0.1:10014")
+UDP53_CONFIG = os.environ.get("VPS_AUTOSCRIPT_UDP53_CONFIG",
+                              f"{ETC_DIR}/udp53.json")
+UDP53_UNIT = "vps-autoscript-udp53"
+DNSTT_BIN = os.environ.get("VPS_AUTOSCRIPT_DNSTT_BIN",
+                           f"{LIB_DIR}/dnstt-server")
+DNSTT_DIR = os.environ.get("VPS_AUTOSCRIPT_DNSTT_DIR", f"{ETC_DIR}/dnstt")
+DNSTT_ENV = os.environ.get("VPS_AUTOSCRIPT_DNSTT_ENV", f"{ETC_DIR}/dnstt.env")
+DNSTT_UNIT = "vps-autoscript-dnstt"
+PAYLOAD_UNIT = "vps-autoscript-ssh-payload"
 
 SS_METHOD = "aes-256-gcm"
+# Xray protocols only. Hysteria2 is a separate daemon with its own
+# accounts, config and stats API, and deliberately does not live here.
 PROTOCOLS = {
     "vmess": {"ws_port": 10001, "path": "/vmess",
               "grpc_port": 10005, "grpc_service": "vmess-grpc"},
@@ -99,14 +129,15 @@ PROTOCOLS = {
     "shadowsocks": {"ws_port": 10004, "path": "/ss",
                     "grpc_port": None, "grpc_service": None},
 }
-ALIASES = {"ss": "shadowsocks", "shadow-socks": "shadowsocks"}
+ALIASES = {"ss": "shadowsocks", "shadow-socks": "shadowsocks",
+           "hy2": "hysteria", "hysteria2": "hysteria"}
 # Units the installer always provides, plus ones whose exact name depends
 # on packaging (Ubuntu's stunnel is stunnel4) and which are only reported
 # or restarted when the unit actually exists.
 SERVICES = ["ssh", "dropbear", "haproxy", "nginx", "xray", "ssh-ws",
             "ovpn-ws", "openvpn-server@server-tcp",
             "openvpn-server@server-udp", "danted", "vnstat", "fail2ban",
-            "chrony"]
+            "chrony", HYSTERIA_UNIT, UDP53_UNIT, PAYLOAD_UNIT]
 OPTIONAL_SERVICES = ["stunnel4", "stunnel", "vps-autoscript-stunnel",
                      "vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
                      "vps-autoscript-udpgw@7300", "badvpn-udpgw@7100",
@@ -117,7 +148,7 @@ OPTIONAL_SERVICES = ["stunnel4", "stunnel", "vps-autoscript-stunnel",
                      "vps-autoscript-reboot.timer",
                      "vps-autoscript-backup.timer",
                      "vps-autoscript-autobackup.timer", "iodine",
-                     "vps-autoscript-slowdns", "udp-custom"]
+                     "vps-autoscript-slowdns", "udp-custom", DNSTT_UNIT]
 EXPECTED_TCP_PORTS = [22, 80, 109, 143, 443, 445, 777, 1080, 1194, 2053, 2087,
                       2096, 2222, 2223, 8080, 8388, 8443, 8880]
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,30}$")
@@ -167,8 +198,9 @@ def atomic_write(path, content, mode=0o600):
 def normalize_kind(kind):
     kind = ALIASES.get((kind or "").strip().lower(),
                        (kind or "").strip().lower())
-    if kind != "ssh" and kind not in PROTOCOLS:
-        die("kind must be ssh, vmess, vless, trojan or shadowsocks (ss)")
+    if kind not in ("ssh", "hysteria") and kind not in PROTOCOLS:
+        die("kind must be ssh, vmess, vless, trojan, shadowsocks (ss) "
+            "or hysteria (hy2)")
     return kind
 
 
@@ -378,7 +410,7 @@ def _banner(width=None):
         return _box("", rows, width, style="double")
     side = ["", _head("A U T O S C R I P T"),
             _accent("premium tunnel panel"),
-            _dim("Xray · SSH · OpenVPN · UDP"),
+            _dim("Xray · SSH · Hysteria2 · DNSTT"),
             _dim("no script password"), ""]
     rows = []
     for art, text in zip(_BANNER_ART, side):
@@ -521,6 +553,7 @@ _STATUS_GROUPS = [
     ("Dropbear", ("dropbear",), (), (("tcp", 109), ("tcp", 143)), ()),
     ("WebSocket", ("ssh-ws", "ovpn-ws"), (),
      (("tcp", 10012), ("tcp", 10015)), ()),
+    ("Payload", (PAYLOAD_UNIT,), (), (("tcp", 10016),), ()),
     ("OpenVPN", ("openvpn-server@server-tcp", "openvpn-server@server-udp"),
      (), (("tcp", 1194), ("udp", 1194)), ()),
     ("UDP gw", ("vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
@@ -533,6 +566,11 @@ _STATUS_GROUPS = [
     # vnStat's database proves its daemon has somewhere live to record.
     ("Fail2ban", ("fail2ban",), (), (), ("/run/fail2ban/fail2ban.sock",)),
     ("vnStat", ("vnstat",), (), (), ("/var/lib/vnstat/vnstat.db",)),
+    # UDP, specifically: TCP 443 is HAProxy and proves nothing here, and
+    # the mux unit must be active as well as a UDP 53 socket existing
+    # (systemd-resolved keeps one on 127.0.0.53 on every Ubuntu box).
+    ("Hysteria", (HYSTERIA_UNIT,), (), (("udp", 443),), ()),
+    ("UDP53", (UDP53_UNIT,), (), (("udp", 53),), ()),
 ]
 
 
@@ -579,7 +617,8 @@ def _service_states():
     return states
 
 def _account_counts(state):
-    counts = {"ssh": len(state["ssh"])}
+    counts = {"ssh": len(state["ssh"]),
+              "hysteria": len(state.get("hysteria", []))}
     for proto in PROTOCOLS:
         counts[proto] = sum(1 for a in state["xray"]
                             if a["protocol"] == proto)
@@ -587,14 +626,21 @@ def _account_counts(state):
 
 
 def _online_count(state):
-    """Cheap online headcount: SSH sessions, OpenVPN status files and the
-    tail of the Xray access log. No API round trips."""
+    """Cheap online headcount: SSH sessions, OpenVPN status files, the
+    tail of the Xray access log and Hysteria's cached loopback device
+    list."""
     try:
         names = {f"ssh-{name}" for name in ssh_sessions()}
         names |= {f"ssh-{name}" for _log, name, _addr in openvpn_clients()}
         labels = {email_label(a) for a in state["xray"] if is_active(a)}
         seen = parse_access_log(read_access_log_tail(256 * 1024))
-        return len(names) + len(labels & set(seen))
+        # Hysteria only knows devices, and its API is loopback, so one
+        # short cached call stays cheap: refused at once when it is down.
+        devices = _hysteria_devices_cached(state)
+        active = {a["name"] for a in state.get("hysteria", [])
+                  if is_active(a)}
+        return (len(names) + len(labels & set(seen))
+                + len(active & {n for n, c in devices.items() if c}))
     except Exception:
         return 0
 
@@ -701,11 +747,12 @@ def _dashboard(state, width=None):
 
     counts = _account_counts(state)
     labels = (("ssh", "SSH"), ("vmess", "VMess"), ("vless", "VLESS"),
-              ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"))
-    strip = "   ".join(f"{_dim(label)} {_accent(counts[key])}"
-                       for key, label in labels)
+              ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"),
+              ("hysteria", "Hysteria2"))
+    strip = "  ".join(f"{_dim(label)} {_accent(counts[key])}"
+                      for key, label in labels)
     online_now = _online_count(state)
-    strip += f"   {_dim('Online')} " + (_good(online_now) if online_now
+    strip += f"  {_dim('Online')} " + (_good(online_now) if online_now
                                         else _dim(online_now))
     if _vlen(strip) > width - 4:
         parts = [f"{label} {counts[key]}" for key, label in labels]
@@ -763,7 +810,17 @@ def migrate_state(state):
     """Fill in fields v1 state files do not have; never drops accounts."""
     state.setdefault("ssh", [])
     state.setdefault("xray", [])
-    for account in state["ssh"] + state["xray"]:
+    state.setdefault("hysteria", [])
+    if not isinstance(state.get("dnstt"), dict):
+        state["dnstt"] = {}
+    if not state.get("hysteria_stats_secret"):
+        # Loopback-only API, but it can kick users and clear counters, so
+        # it still gets a real secret. render_hysteria persists it before
+        # any config carrying it is written.
+        state["hysteria_stats_secret"] = secrets.token_urlsafe(32)
+    for account in state["hysteria"]:
+        account["protocol"] = "hysteria"
+    for account in state["ssh"] + state["xray"] + state["hysteria"]:
         for key, default in ACCOUNT_DEFAULTS.items():
             account.setdefault(key, default)
     for account in state["xray"]:
@@ -792,8 +849,9 @@ def save_state(state):
 
 def find_account(state, kind, name, required=True):
     kind = normalize_kind(kind)
-    pool = state["ssh"] if kind == "ssh" else [
-        a for a in state["xray"] if a["protocol"] == kind]
+    pool = (state["ssh"] if kind == "ssh"
+            else state.get("hysteria", []) if kind == "hysteria"
+            else [a for a in state["xray"] if a["protocol"] == kind])
     for account in pool:
         if account["name"] == name:
             return account
@@ -1001,6 +1059,145 @@ def render_xray(state, restart=True):
 
 
 # --------------------------------------------------------------------------
+# Hysteria2 config rendering and stats API
+#
+# A separate daemon from Xray, and the differences are worth spelling out
+# because the menu must not pretend otherwise. Hysteria v2 has no hot
+# reload, so every account change restarts it and drops live Hysteria
+# connections for a second or two (certificates are the exception: they
+# are re-read on each handshake). Its stats API counts devices, not IP
+# addresses, and traffic that arrived through the UDP 53 multiplexer
+# reaches it from loopback, so a per-account limit here can only ever be
+# a device limit. sniGuard is disabled on the owner's explicit
+# instruction: any SNI is accepted, every client link carries insecure=1
+# and no certificate pin, which means clients do not verify the server
+# certificate at all.
+# --------------------------------------------------------------------------
+
+def render_hysteria(state, restart=True):
+    """Write hysteria.yaml from state; restart only a unit that exists.
+
+    Returns True when the unit was restarted. During an early install the
+    binary and unit may not be there yet, and in test mode there is no
+    systemd to ask, so a missing unit is not an error: the config is
+    written and the installer starts the daemon when it exists. A unit
+    that exists but does not come back up is an error, said out loud.
+    """
+    if not state.get("hysteria_stats_secret"):
+        state["hysteria_stats_secret"] = secrets.token_urlsafe(32)
+    # Persist first: a config carrying a stats secret the state file does
+    # not know would leave enforce unable to talk to the API it just made.
+    save_state(state)
+    users = {a["name"]: a["secret"] for a in state.get("hysteria", [])
+             if is_active(a)}
+    if not users:
+        # Hysteria will not start with an empty userpass map. This user is
+        # random, stored nowhere and replaced on the next render, so it
+        # keeps the daemon up without being an account anybody can use.
+        users = {"no-accounts-" + secrets.token_hex(6):
+                 secrets.token_urlsafe(32)}
+    # json.dumps for every string: a JSON string is a valid YAML string,
+    # so a chosen password full of colons, hashes or quotes cannot break
+    # out of its own line.
+    lines = [
+        "# Generated by vps-autoscript from its state file; edits here are",
+        "# overwritten on the next account change.",
+        "listen: :443",
+        "tls:",
+        f"  cert: {json.dumps(f'{TLS_DIR}/fullchain.pem')}",
+        f"  key: {json.dumps(f'{TLS_DIR}/privkey.pem')}",
+        "  sniGuard: disable",
+        "auth:",
+        "  type: userpass",
+        "  userpass:",
+    ]
+    lines += [f"    {json.dumps(name)}: {json.dumps(password)}"
+              for name, password in users.items()]
+    lines += [
+        "trafficStats:",
+        f"  listen: {json.dumps(HYSTERIA_STATS)}",
+        f"  secret: {json.dumps(state['hysteria_stats_secret'])}",
+    ]
+    # 0600 and the service runs as root: every account password is in here.
+    atomic_write(HYSTERIA_CONFIG, "\n".join(lines) + "\n", 0o600)
+    if not restart or TEST_MODE or not unit_exists(HYSTERIA_UNIT):
+        return False
+    system_run(["systemctl", "restart", HYSTERIA_UNIT])
+    time.sleep(1)  # a simple unit can exit at once and still return 0
+    if subprocess.run(["systemctl", "is-active", "--quiet",
+                       HYSTERIA_UNIT]).returncode:
+        die(f"{HYSTERIA_UNIT} is not active after restart; "
+            f"see: journalctl -u {HYSTERIA_UNIT}")
+    return True
+
+
+def _hysteria_api(state, path, payload=None, timeout=2):
+    """Parsed JSON from Hysteria's loopback stats API, or None.
+
+    Plain HTTP on 127.0.0.1 with the secret raw in Authorization (that is
+    the API's own scheme, not a Bearer token). Enforce runs every minute,
+    so a restarting or absent daemon degrades to "no data" quickly, never
+    to a traceback and never to disabling anybody on a guess.
+    """
+    secret = state.get("hysteria_stats_secret")
+    if TEST_MODE or not secret:
+        return None
+    headers = {"Authorization": secret}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        f"http://{HYSTERIA_STATS}{path}", data=data, headers=headers,
+        method="POST" if payload is not None else "GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        return None
+    if not body:
+        return {}
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+def _hysteria_devices(state, timeout=2):
+    """{username: connected device count}, or None if the API is silent."""
+    data = _hysteria_api(state, "/online", timeout=timeout)
+    if not isinstance(data, dict):
+        return None
+    devices = {}
+    for name, count in data.items():
+        try:
+            devices[str(name)] = max(int(count), 0)
+        except (TypeError, ValueError):
+            continue
+    return devices
+
+
+def _hysteria_devices_cached(state):
+    """Dashboard version: five seconds of cache, {} when unavailable."""
+    if not state.get("hysteria"):
+        return {}
+    if time.time() - _UI_CACHE.get("hysteria_at", 0) < 5:
+        return _UI_CACHE.get("hysteria_devices", {})
+    devices = _hysteria_devices(state, timeout=0.4) or {}
+    _UI_CACHE["hysteria_devices"] = devices
+    _UI_CACHE["hysteria_at"] = time.time()
+    return devices
+
+
+def _hysteria_kick(state, names):
+    """Drop these users' Hysteria connections through the API."""
+    names = [n for n in names if n]
+    if not names:
+        return True
+    return _hysteria_api(state, "/kick", payload=names) is not None
+
+
+# --------------------------------------------------------------------------
 # Client links
 # --------------------------------------------------------------------------
 
@@ -1027,6 +1224,25 @@ def _ss_userinfo(secret):
 def links_for(state, acct):
     """[(label, link)] for every transport this account can actually use."""
     domain, proto, name = state["domain"], acct["protocol"], acct["name"]
+    if proto == "hysteria":
+        # User and password are percent-encoded separately, so a colon,
+        # @ or slash in a chosen password cannot move the separator or
+        # the host. insecure=1 on every link and no pinSHA256, on the
+        # owner's instruction; the card says plainly what that costs.
+        user = urllib.parse.quote(name, safe="")
+        password = urllib.parse.quote(acct["secret"], safe="")
+        query = urllib.parse.urlencode({"sni": domain, "insecure": "1"})
+        return [
+            (label, f"hysteria2://{user}:{password}@{domain}:{ports}/"
+                    f"?{query}#{urllib.parse.quote(tag, safe='')}")
+            for label, ports, tag in (
+                ("UDP 53 (DNS port, through the multiplexer)", "53",
+                 f"{name}-53"),
+                ("UDP 443 direct", "443", f"{name}-443"),
+                # 53 is deliberately not in the hopping set: it is the
+                # multiplexer, not a redirect to 443.
+                ("Port hopping 443,20000-30000", "443,20000-30000",
+                 f"{name}-hopping"))]
     spec = PROTOCOLS[proto]
     links = []
     if proto == "shadowsocks":
@@ -1171,7 +1387,9 @@ def account_line(kind, acct):
     elif acct.get("used_bytes"):
         bits.append(f"used {format_bytes(acct['used_bytes'])}")
     if acct.get("ip_limit"):
-        bits.append(f"limit {acct['ip_limit']} IP/session(s)")
+        bits.append(f"limit {acct['ip_limit']} "
+                    + ("device(s)" if kind == "hysteria"
+                       else "IP/session(s)"))
     if is_expired(acct):
         bits.append("EXPIRED")
     if acct.get("disabled"):
@@ -1292,8 +1510,9 @@ def show_ssh(state, acct, password=None, created=False):
         ("SSH-SSL", "445 / 777  (stunnel)"),
         ("SSH-WS TLS", "443 / 8443 / 2096 / 2087"),
         ("SSH-WS plain", "80 / 8080 / 8880"),
-        ("WS path", "/ssh-ws"),
-        ("Host / SNI", domain),
+        ("WS path", "/ssh-ws  (real WebSocket framing)"),
+        ("Any payload", "YES — any method/path/Host, any blocks"),
+        ("Host / SNI", f"{domain}  (or any value, payload mode)"),
         ("OpenVPN", "TCP + UDP 1194  ·  WS path /ovpn-ws"),
         ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300  (in tunnel)"),
         ("SOCKS5", "1080  (same username/password)"),
@@ -1305,6 +1524,14 @@ def show_ssh(state, acct, password=None, created=False):
     ]
     _print_box("SSH / OPENVPN ACCOUNT" + (" CREATED" if created else ""),
                _detail_rows(pairs, width), width, style="double")
+    print(_dim("\n  Injector payloads: anything works on the ports above "
+               "— any method,"))
+    print(_dim("  path, Host/SNI or headers, one block or several "
+               "pipelined. For example:"))
+    print(f"  GET / HTTP/1.1[crlf]Host: {domain}[crlf]"
+          "Upgrade: websocket[crlf][crlf]")
+    print(_dim("  Reserved first paths: /vmess /vless /trojan /ss "
+               "/ssh-ws /ovpn-ws."))
     url = download_url(state)
     if url:
         try:
@@ -1318,10 +1545,54 @@ def show_ssh(state, acct, password=None, created=False):
         print(url + "client-tcp.ovpn")
 
 
+def show_hysteria(state, acct, created=False):
+    width = _term_width()
+    domain = state["domain"]
+    pairs = [
+        ("Username", acct["name"]),
+        ("Password", acct["secret"]),
+        ("Domain", domain),
+        ("IPv4", server_ipv4() or "—"),
+        (None, None),
+        ("UDP 53", "DNS port, through the multiplexer"),
+        ("UDP 443", "direct"),
+        ("Hopping", "443,20000-30000"),
+        ("SNI", f"{domain}  (default; can be changed to any value)"),
+        ("Allow insecure", "ON  (insecure=1)"),
+        (None, None),
+        ("Quota", _quota_text(acct)),
+        ("Device limit", str(acct["ip_limit"]) if acct.get("ip_limit")
+         else "unlimited"),
+        ("Expires", _expiry_text(acct)),
+        ("Status", _status_text(acct)),
+    ]
+    _print_box("HYSTERIA2 ACCOUNT" + (" CREATED" if created else ""),
+               _detail_rows(pairs, width), width, style="double")
+    _print_links(links_for(state, acct))
+    print(_dim("\n  Any SNI is accepted, so the SNI above can be changed "
+               "to any value;"))
+    print(_dim("  keep Allow Insecure ON. Insecure means no certificate "
+               "verification,"))
+    print(_dim("  so a man in the middle could impersonate this server."))
+    print(_dim("  UDP 53 is Hysteria on the DNS port, not DNS tunnelling. "
+               "The limit"))
+    print(_dim("  counts devices, not IPs: traffic proxied in on 53 "
+               "hides the real"))
+    print(_dim("  client IP from Hysteria. Account changes restart "
+               "Hysteria (it has"))
+    print(_dim("  no hot reload), so live Hysteria connections drop "
+               "briefly."))
+
+
 def show_account(state, kind, name):
     kind = normalize_kind(kind)
     acct = find_account(state, kind, name)
-    show_ssh(state, acct) if kind == "ssh" else show_xray(state, acct)
+    if kind == "ssh":
+        show_ssh(state, acct)
+    elif kind == "hysteria":
+        show_hysteria(state, acct)
+    else:
+        show_xray(state, acct)
 
 
 def _member_rows(state, kind=None):
@@ -1330,6 +1601,8 @@ def _member_rows(state, kind=None):
         rows += [("ssh", a) for a in state["ssh"]]
     rows += [(a["protocol"], a) for a in state["xray"]
              if kind is None or a["protocol"] == kind]
+    if kind in (None, "hysteria"):
+        rows += [("hysteria", a) for a in state.get("hysteria", [])]
     return rows
 
 
@@ -1368,7 +1641,7 @@ def list_accounts(state, brief=False):
     if brief:
         member_list(state)
         return
-    if not state["ssh"] and not state["xray"]:
+    if not state["ssh"] and not state["xray"] and not state.get("hysteria"):
         print("no accounts yet")
         return
     for acct in state["ssh"]:
@@ -1376,6 +1649,9 @@ def list_accounts(state, brief=False):
         print()
     for acct in state["xray"]:
         show_xray(state, acct)
+        print()
+    for acct in state.get("hysteria", []):
+        show_hysteria(state, acct)
         print()
 
 
@@ -1396,6 +1672,8 @@ def add_xray(state, proto, name, days, quota_gb=0, ip_limit=0, password=None):
     proto = normalize_kind(proto)
     if proto == "ssh":
         die("use add-ssh for SSH accounts")
+    if proto == "hysteria":
+        die("use add-hysteria for Hysteria2 accounts")
     check_name(name)
     if find_account(state, proto, name, required=False):
         die(f"{proto} account {name!r} already exists")
@@ -1410,6 +1688,31 @@ def add_xray(state, proto, name, days, quota_gb=0, ip_limit=0, password=None):
     render_xray(state)
     show_xray(state, acct, created=True)
     notify(state, f"new {proto} account {name}, expires {acct['expiry']}")
+    return acct
+
+
+def add_hysteria(state, name, days, quota_gb=0, ip_limit=0, password=None):
+    """One Hysteria2 userpass account.
+
+    The menu always asks for a chosen password. On the command line an
+    omitted --password generates one, exactly as add-ssh does, and it is
+    printed on the card either way rather than chosen silently. A trial
+    is the labelled automatic case. ip_limit is a device limit here (see
+    the Hysteria section above); the field name is shared with the other
+    accounts so state, backup and reports stay one shape.
+    """
+    check_name(name)
+    if find_account(state, "hysteria", name, required=False):
+        die(f"hysteria account {name!r} already exists")
+    password = check_password(password or secrets.token_urlsafe(12))
+    acct = {"protocol": "hysteria", "name": name, "secret": password,
+            "expiry": expiry_date(days),
+            **new_account_fields(quota_gb, ip_limit)}
+    state.setdefault("hysteria", []).append(acct)
+    save_state(state)
+    render_hysteria(state)
+    show_hysteria(state, acct, created=True)
+    notify(state, f"new hysteria account {name}, expires {acct['expiry']}")
     return acct
 
 
@@ -1453,6 +1756,10 @@ def trial(state, kind, days=1, quota_gb=0, ip_limit=0):
         if quota_gb:
             die("SSH accounts have no byte quota; use --ip-limit instead")
         return add_ssh(state, name, days, ip_limit=ip_limit)
+    if kind == "hysteria":
+        # Trial: automatic name and password, labelled as such by the
+        # menu and printed on the card.
+        return add_hysteria(state, name, days, quota_gb, ip_limit)
     return add_xray(state, kind, name, days, quota_gb, ip_limit)
 
 
@@ -1463,6 +1770,10 @@ def delete(state, kind, name):
         system_run(["userdel", name], check=False)
         state["ssh"].remove(acct)
         save_state(state)
+    elif kind == "hysteria":
+        state["hysteria"].remove(acct)
+        save_state(state)
+        render_hysteria(state)
     else:
         state["xray"].remove(acct)
         save_state(state)
@@ -1484,10 +1795,15 @@ def renew(state, kind, name, days, reset_usage=False):
         acct["used_bytes"] = 0
         # last_counter is deliberately kept: it is the Xray counter value
         # already accounted for, so the next delta starts from there.
+        # Hysteria counters are read with clear=1 and have no such value.
     if kind == "ssh":
         system_run(["usermod", "-e", acct["expiry"], name], check=False)
         save_state(state)
         show_ssh(state, acct)
+    elif kind == "hysteria":
+        save_state(state)
+        render_hysteria(state)
+        show_hysteria(state, acct)
     else:
         save_state(state)
         render_xray(state)
@@ -1509,6 +1825,8 @@ def set_limits(state, kind, name, quota_gb=None, ip_limit=None):
         acct["ip_limit"] = check_limit(ip_limit)
     save_state(state)
     print(account_line(kind, acct))
+    if kind == "hysteria" and ip_limit is not None:
+        print("the Hysteria limit counts connected devices, not IPs")
     print("limits apply at the next enforce run (within a minute)")
     return acct
 
@@ -1523,6 +1841,8 @@ def unlock(state, kind, name, reset_usage=False):
     save_state(state)
     if kind == "ssh":
         system_run(["usermod", "-U", name], check=False)
+    elif kind == "hysteria":
+        render_hysteria(state)
     else:
         render_xray(state)
     print(account_line(kind, acct))
@@ -1534,14 +1854,20 @@ def unlock(state, kind, name, reset_usage=False):
 
 
 def prune(state):
-    changed = False
+    xray_changed = hysteria_changed = changed = False
     removed = []
     for acct in list(state["xray"]):
         if is_expired(acct):
             print(f"expired, removing {acct['protocol']} {acct['name']}")
             state["xray"].remove(acct)
             removed.append(f"{acct['protocol']} {acct['name']}")
-            changed = True
+            xray_changed = changed = True
+    for acct in list(state.get("hysteria", [])):
+        if is_expired(acct):
+            print(f"expired, removing hysteria {acct['name']}")
+            state["hysteria"].remove(acct)
+            removed.append(f"hysteria {acct['name']}")
+            hysteria_changed = changed = True
     for acct in list(state["ssh"]):
         if is_expired(acct):
             print(f"expired, removing ssh {acct['name']}")
@@ -1551,7 +1877,11 @@ def prune(state):
             changed = True
     if changed:
         save_state(state)
-        render_xray(state)
+        # Only the daemon whose accounts changed is restarted.
+        if xray_changed:
+            render_xray(state)
+        if hysteria_changed:
+            render_hysteria(state)
         notify(state, "expired and removed: " + ", ".join(removed))
     else:
         print("nothing expired")
@@ -1810,17 +2140,27 @@ def enforce_ssh(state, sessions=None):
 
 
 def enforce(state, counters=None, log_seen=None, sessions=None,
-            check_ips=True, quiet=False):
+            check_ips=True, quiet=False, hysteria_traffic=None,
+            hysteria_devices=None):
     """Account for traffic, then disable whoever is over a limit.
 
     Returns the list of actions taken. State is saved when usage moved;
-    the Xray config is re-rendered (and Xray restarted) only when the set
-    of active accounts actually changed, so a minutely timer does not
-    bounce every connection once a minute.
+    a daemon's config is re-rendered (and that daemon restarted) only
+    when its own set of active accounts actually changed, so a minutely
+    timer does not bounce every connection once a minute and a Hysteria
+    expiry never restarts Xray, or the other way round.
+
+    Hysteria traffic is read with clear=1, so each reading is already a
+    delta and there is no last_counter to keep; the price is that bytes
+    moved between that read and a restart in the same run are not seen.
+    Its limit is connected devices, and going over it kicks the user
+    rather than disabling the account: the API cannot tell which device
+    was there first, so everybody on that account reconnects.
     """
     if counters is None:
         counters = query_user_counters()
-    actions, usage_changed, config_changed = [], False, False
+    actions, usage_changed = [], False
+    config_changed = hysteria_changed = False
     for acct in state["xray"]:
         label = email_label(acct)
         if label in counters and apply_counter(acct, counters[label]):
@@ -1851,12 +2191,66 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
             config_changed = True
             actions.append(f"disabled {acct['protocol']} {acct['name']}: "
                            f"{reason}")
+    if state.get("hysteria"):
+        traffic = (hysteria_traffic if hysteria_traffic is not None
+                   else _hysteria_api(state, "/traffic?clear=1"))
+        if isinstance(traffic, dict):
+            for acct in state["hysteria"]:
+                row = traffic.get(acct["name"])
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    delta = (max(int(row.get("tx") or 0), 0)
+                             + max(int(row.get("rx") or 0), 0))
+                except (TypeError, ValueError):
+                    continue
+                if delta:
+                    acct["used_bytes"] = (int(acct.get("used_bytes") or 0)
+                                          + delta)
+                    usage_changed = True
+        devices = hysteria_devices
+        if (devices is None and check_ips and any(
+                a.get("ip_limit") and is_active(a)
+                for a in state["hysteria"])):
+            devices = _hysteria_devices(state)
+        for acct in state["hysteria"]:
+            if acct.get("disabled"):
+                continue
+            reason = None
+            if is_expired(acct):
+                reason = f"expired {acct['expiry']}"
+            elif (acct.get("quota_bytes")
+                  and acct["used_bytes"] >= acct["quota_bytes"]):
+                reason = (f"quota used: {format_bytes(acct['used_bytes'])} "
+                          f"of {format_bytes(acct['quota_bytes'])}")
+            if reason:
+                acct["disabled"] = True
+                acct["disabled_reason"] = reason
+                hysteria_changed = True
+                actions.append(f"disabled hysteria {acct['name']}: {reason}")
+            elif check_ips and acct.get("ip_limit") and devices:
+                count = devices.get(acct["name"], 0)
+                if count > acct["ip_limit"]:
+                    # No restart fallback here: bouncing every Hysteria
+                    # user once a minute because one account is over its
+                    # device limit would be worse than saying so.
+                    if _hysteria_kick(state, [acct["name"]]):
+                        actions.append(
+                            f"kicked hysteria {acct['name']}: {count} "
+                            f"devices over a limit of {acct['ip_limit']}")
+                    else:
+                        actions.append(
+                            f"hysteria {acct['name']} has {count} devices "
+                            f"over a limit of {acct['ip_limit']}, but the "
+                            f"stats API would not kick them")
     actions += enforce_ssh(state, sessions)
     ensure_speed_limit(state)
-    if usage_changed or config_changed:
+    if usage_changed or config_changed or hysteria_changed:
         save_state(state)
     if config_changed:
         render_xray(state)
+    if hysteria_changed:
+        render_hysteria(state)
     if not quiet:
         print("\n".join(actions) if actions else "nothing to enforce")
     return actions
@@ -1903,6 +2297,20 @@ def online(state, kind=None):
             found = True
             print(f"{acct['protocol']:<12} {acct['name']}  "
                   f"{len(ips)} IP(s): {', '.join(sorted(ips))}")
+    if kind in (None, "hysteria"):
+        active = [a for a in state.get("hysteria", []) if is_active(a)]
+        if active:
+            devices = _hysteria_devices(state)
+            if devices is None:
+                found = True  # unknown is not the same as nobody
+                print(f"{'hysteria':<12} stats API not answering on "
+                      f"{HYSTERIA_STATS}, so Hysteria devices are unknown")
+            else:
+                for acct in active:
+                    if devices.get(acct["name"]):
+                        found = True
+                        print(f"{'hysteria':<12} {acct['name']}  "
+                              f"{devices[acct['name']]} device(s)")
     sessions = ssh_sessions() if kind in (None, "ssh") else {}
     for acct in state["ssh"] if kind in (None, "ssh") else ():
         mine = sessions.get(acct["name"], ())
@@ -1916,8 +2324,9 @@ def online(state, kind=None):
         found = True
         print(f"{'openvpn':<12} {name}  {address}  ({log})")
     if not found:
-        print("nobody online (Xray IPs come from the stats API, falling "
-              "back to the last 10 minutes of the access log)")
+        print("nobody online (Xray IPs come from its stats API, falling "
+              "back to the last 10 minutes of the access log; Hysteria "
+              "reports devices, not IPs)")
 
 
 # --------------------------------------------------------------------------
@@ -2019,8 +2428,11 @@ def system_info(state):
     print(f"disk /:  {format_bytes(disk.used)} used of "
           f"{format_bytes(disk.total)} ({format_bytes(disk.free)} free)")
     print(f"uptime:  {uptime}   load {', '.join(f'{n:.2f}' for n in os.getloadavg())}")
-    print(f"accounts: {len(state['ssh'])} ssh, {len(state['xray'])} xray "
-          f"({sum(1 for a in state['xray'] if a.get('disabled'))} disabled)")
+    disabled = sum(1 for a in state["xray"] + state.get("hysteria", [])
+                   if a.get("disabled"))
+    print(f"accounts: {len(state['ssh'])} ssh, {len(state['xray'])} xray, "
+          f"{len(state.get('hysteria', []))} hysteria "
+          f"({disabled} disabled)")
     ports = listening_ports()
     missing = [p for p in EXPECTED_TCP_PORTS if p not in ports["tcp"]]
     print("TCP listening: " + (", ".join(str(p) for p in EXPECTED_TCP_PORTS
@@ -2029,8 +2441,21 @@ def system_info(state):
         print("TCP expected but NOT listening: "
               + ", ".join(str(p) for p in missing))
     print("UDP listening (ours): "
-          + (", ".join(str(p) for p in (1194, 8388, 7100, 7200, 7300)
+          + (", ".join(str(p) for p in (443, 1194, 8388, 10053)
                        if p in ports["udp"]) or "none"))
+    # 53 and the hopping range cannot be read off a socket list: resolved
+    # owns a 53 of its own, and a redirect is not a listener.
+    print(f"Hysteria2: unit {_unit_state(HYSTERIA_UNIT)}, UDP 443 "
+          f"{'listening' if 443 in ports['udp'] else 'not listening'}; "
+          f"UDP 53 multiplexer {_unit_state(UDP53_UNIT)}; "
+          f"DNSTT {_unit_state(DNSTT_UNIT)}"
+          + (f" for {state['dnstt']['domain']}"
+             if state.get("dnstt", {}).get("enabled") else ""))
+    redirect = _hopping_redirect()
+    print("port hopping 20000-30000 -> 443: "
+          + ("redirect present" if redirect
+             else "not checked" if redirect is None
+             else "redirect MISSING"))
     if shutil.which("vnstat") and not TEST_MODE:
         try:
             result = subprocess.run(["vnstat", "--short"], capture_output=True,
@@ -2214,6 +2639,14 @@ def change_domain(state, new, skip_dns_check=False, email=None):
                            check=True)
     _reload_proxies()
     render_xray(state)
+    # After the TLS bundle: Hysteria reads the same two files, and its
+    # links carry the new domain as address and default SNI. A DNSTT zone
+    # under the old domain is DNS the operator owns, so it is left alone
+    # and said out loud below rather than silently repointed.
+    render_hysteria(state)
+    if state.get("dnstt", {}).get("domain"):
+        print(f"DNSTT is still delegated as {state['dnstt']['domain']}; "
+              f"run menu dnstt setup if that zone should move too")
     print(f"domain changed {old} -> {new}; every client link changes with "
           f"it, so reissue them from: menu list")
 
@@ -2237,6 +2670,14 @@ def _shadow_hashes(names):
     return hashes
 
 
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read() or None
+    except OSError:
+        return None
+
+
 def backup(state, path=None):
     if not path:
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2254,6 +2695,11 @@ def backup(state, path=None):
         "ssh_password_hashes": _shadow_hashes(
             {a["name"] for a in state["ssh"]}),
         "download_token": token,
+        # Hysteria accounts and the stats secret are in the state above.
+        # The DNSTT keypair is not, and losing it would change the public
+        # key every client holds, so both files travel in this 0600 file.
+        "dnstt_keys": {name: text for name in ("server.key", "server.pub")
+                       if (text := _read_text(f"{DNSTT_DIR}/{name}"))},
     }
     # 0600 from the first byte (atomic_write chmods before the rename):
     # this file holds every account secret and SSH password hash.
@@ -2261,7 +2707,9 @@ def backup(state, path=None):
     print(f"backup written to {path} (mode 0600): "
           f"{len(state['ssh'])} ssh account(s), "
           f"{len(state['xray'])} xray account(s), "
+          f"{len(state.get('hysteria', []))} hysteria account(s), "
           f"{len(payload['ssh_password_hashes'])} password hash(es), "
+          f"DNSTT keys {'included' if payload['dnstt_keys'] else 'absent'}, "
           f"download token {'included' if token else 'absent'}")
     print("it does not hold the TLS certificate or the OpenVPN PKI; a "
           "restore onto a new box still needs install.sh run first")
@@ -2296,8 +2744,35 @@ def restore(path):
             except KeyError:
                 pass
     for acct in state["xray"]:
-        normalize_kind(acct["protocol"])
+        if acct["protocol"] not in PROTOCOLS:
+            die(f"backup has a non-Xray protocol in its xray accounts: "
+                f"{acct['protocol']}")
         check_name(acct["name"])
+        datetime.date.fromisoformat(acct["expiry"])
+    seen = set()
+    for acct in state.get("hysteria", []):
+        check_name(acct["name"])
+        datetime.date.fromisoformat(acct["expiry"])
+        if not isinstance(acct.get("secret"), str) or not acct["secret"]:
+            die(f"hysteria account {acct['name']} has no password")
+        if acct["name"] in seen:
+            die(f"backup has two hysteria accounts called {acct['name']}; "
+                f"one would silently win in the rendered config")
+        seen.add(acct["name"])
+    dnstt_keys = payload.get("dnstt_keys") or {}
+    if not isinstance(dnstt_keys, dict) or not all(
+            isinstance(v, str) and v for v in dnstt_keys.values()):
+        die("backup DNSTT keys are not text")
+    if bool(dnstt_keys.get("server.key")) != bool(dnstt_keys.get("server.pub")):
+        die("backup holds only half a DNSTT keypair")
+    info = state.get("dnstt", {})
+    if info.get("enabled"):
+        if not DOMAIN_RE.match(info.get("domain", "")):
+            die("backup enables DNSTT without a usable domain")
+        if not dnstt_keys and not os.path.isfile(f"{DNSTT_DIR}/server.key"):
+            die("backup enables DNSTT but carries no keypair and this "
+                "server has none; restore it with DNSTT disabled, then "
+                "run menu dnstt setup")
     if not TEST_MODE:
         system_run(["groupadd", "-f", "vps-tunnel"], check=False)
     restored, passwordless = [], []
@@ -2327,9 +2802,34 @@ def restore(path):
                      0o600)
     save_state(state)
     render_xray(state)
+    render_hysteria(state)
+    if dnstt_keys:
+        os.makedirs(DNSTT_DIR, exist_ok=True)
+        os.chmod(DNSTT_DIR, 0o700)
+        atomic_write(f"{DNSTT_DIR}/server.key", dnstt_keys["server.key"],
+                     0o600)
+        atomic_write(f"{DNSTT_DIR}/server.pub", dnstt_keys["server.pub"],
+                     0o644)
+    if info.get("domain") or dnstt_keys:
+        if info.get("enabled"):
+            atomic_write(DNSTT_ENV, f"DNSTT_DOMAIN={info['domain']}\n",
+                         0o644)
+            _write_udp53(info["domain"], required=False)
+            if not TEST_MODE and unit_exists(DNSTT_UNIT):
+                system_run(["systemctl", "enable", "--now", DNSTT_UNIT],
+                           check=False)
+        else:
+            try:
+                os.unlink(DNSTT_ENV)
+            except OSError:
+                pass
+            _write_udp53("", required=False)
+        _restart_present(UDP53_UNIT)
     print(f"restored {state['domain']}: {len(state['ssh'])} ssh account(s) "
           f"({len(restored)} with their old password), "
-          f"{len(state['xray'])} xray account(s)")
+          f"{len(state['xray'])} xray account(s), "
+          f"{len(state.get('hysteria', []))} hysteria account(s)"
+          + (f", DNSTT {info['domain']}" if info.get("enabled") else ""))
     if passwordless:
         print("no password hash in the backup, so these SSH accounts "
               "cannot log in until recreated: " + ", ".join(passwordless))
@@ -2419,7 +2919,7 @@ OWN_PATHS = [
     "/var/log/vps-autoscript-install.log",
     "/usr/local/lib/vps-autoscript",
 ]
-OUR_UNITS = ["ssh-ws", "ovpn-ws", "vps-autoscript-nat",
+OUR_UNITS = ["ssh-ws", "ovpn-ws", PAYLOAD_UNIT, "vps-autoscript-nat",
              "vps-autoscript-stunnel", "vps-autoscript-telegram",
              "vps-autoscript-enforce.timer", "vps-autoscript-enforce",
              "vps-autoscript-prune.timer", "vps-autoscript-prune",
@@ -2429,7 +2929,12 @@ OUR_UNITS = ["ssh-ws", "ovpn-ws", "vps-autoscript-nat",
              "badvpn-udpgw@7200", "badvpn-udpgw@7300",
              "openvpn-server@server-tcp", "openvpn-server@server-udp",
              "vps-autoscript-backup.timer", "vps-autoscript-backup",
-             "vps-autoscript-autobackup.timer", "danted", "haproxy", "xray"]
+             "vps-autoscript-autobackup.timer", "danted", "haproxy", "xray",
+             # Multiplexer first, so nothing is still routing to a daemon
+             # that is going away. Their binaries and configs live under
+             # /usr/local/lib/vps-autoscript and ETC_DIR, both removed
+             # below.
+             UDP53_UNIT, DNSTT_UNIT, HYSTERIA_UNIT]
 
 
 def _remove(path):
@@ -2481,6 +2986,19 @@ def uninstall(state, yes=False):
     menu = "/usr/local/sbin/menu"
     if os.path.islink(menu) and "vps-autoscript" in os.readlink(menu):
         _remove(menu)
+    if not TEST_MODE and shutil.which("iptables"):
+        # Best effort, and only our exact redirect: the installer's rule
+        # may be absent, already gone, or spelled with an interface, and
+        # none of that should stop an uninstall. UFW rules are left as
+        # they are, as they always have been here, because a port the
+        # operator opened themselves is not ours to close.
+        for _ in range(10):
+            if subprocess.run(
+                    ["iptables", "-t", "nat", "-D", "PREROUTING", "-p", "udp",
+                     "--dport", "20000:30000", "-j", "REDIRECT",
+                     "--to-ports", "443"], capture_output=True).returncode:
+                break
+            print("removed the UDP 20000:30000 -> 443 redirect")
     system_run(["systemctl", "daemon-reload"], check=False)
     if not TEST_MODE and shutil.which("sshd"):
         # Our drop-in is gone; prove the remaining config is valid before
@@ -2525,13 +3043,30 @@ def check_limit_report(state, kind=None):
                     + f"expires {acct['expiry']}"
                     + (f"  DISABLED ({acct['disabled_reason']})"
                        if acct["disabled"] else ""))
+    if kind in (None, "hysteria") and state.get("hysteria"):
+        devices = _hysteria_devices(state)
+        for acct in state["hysteria"]:
+            quota = (f"{format_bytes(acct['used_bytes'])} of "
+                     f"{format_bytes(acct['quota_bytes'])} "
+                     f"({100 * acct['used_bytes'] / acct['quota_bytes']:.1f}%)"
+                     if acct["quota_bytes"] else
+                     f"{format_bytes(acct['used_bytes'])} (no quota)")
+            rows.append(f"{'hysteria':<12} {acct['name']}  {quota}  "
+                        + (f"{devices.get(acct['name'], 0)} device(s)  "
+                           if devices is not None else "")
+                        + (f"limit {acct['ip_limit']} device(s)  "
+                           if acct["ip_limit"] else "")
+                        + f"expires {acct['expiry']}"
+                        + (f"  DISABLED ({acct['disabled_reason']})"
+                           if acct["disabled"] else ""))
     print("\n".join(rows) if rows else "no accounts")
 
 
 def expired_report(state, within_days=3):
     today = datetime.date.today()
     found = False
-    for kind, pool in (("ssh", state["ssh"]), (None, state["xray"])):
+    for kind, pool in (("ssh", state["ssh"]), (None, state["xray"]),
+                       ("hysteria", state.get("hysteria", []))):
         for acct in pool:
             expiry = datetime.date.fromisoformat(acct["expiry"])
             label = kind or acct["protocol"]
@@ -2550,17 +3085,22 @@ PORT_TABLE = [
     ("tcp", "22/2222/2223", "OpenSSH"), ("tcp", "109/143", "Dropbear"),
     ("tcp", "445/777", "SSH over SSL (stunnel)"),
     ("tcp", "443/8443/2096/2087",
-     "HAProxy TLS: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws"),
-    ("tcp", "80/8080/8880", "HAProxy HTTP, same paths, plus ACME/downloads"),
+     "HAProxy TLS: reserved WS paths, any other payload to SSH"),
+    ("tcp", "80/8080/8880", "HAProxy HTTP, same, plus ACME/downloads"),
     ("tcp", "2053", "nginx gRPC TLS: vmess-grpc vless-grpc trojan-grpc"),
     ("tcp", "1080", "SOCKS5 (dante), SSH username/password"),
     ("tcp+udp", "1194", "OpenVPN"), ("tcp+udp", "8388", "Shadowsocks direct"),
     ("tcp", "127.0.0.1:7100/7200/7300", "udpgw gateway, TCP (through the tunnel)"),
     ("tcp", "127.0.0.1:10001-10007", "Xray WS and gRPC inbounds (loopback)"),
     ("tcp", "127.0.0.1:10012/10015", "OpenVPN-WS and SSH-WS proxies (loopback)"),
+    ("tcp", "127.0.0.1:10016", "any-payload SSH injector proxy (loopback)"),
     ("tcp", "127.0.0.1:10080", "nginx default site (loopback)"),
     ("tcp", "127.0.0.1:10085", "Xray stats API (loopback only)"),
-    ("udp", "53", "SlowDNS, only if the optional setup was run"),
+    ("udp", "53", "UDP 53 multiplexer: Hysteria, plus DNSTT TXT if set up"),
+    ("udp", "443", "Hysteria2 direct (QUIC)"),
+    ("udp", "20000-30000", "Hysteria2 port hopping (iptables redirect)"),
+    ("udp", "127.0.0.1:10053", "DNSTT server, upstream SSH 22 (loopback)"),
+    ("tcp", "127.0.0.1:10014", "Hysteria stats API (loopback only)"),
 ]
 
 
@@ -2569,6 +3109,26 @@ def _unit_active(unit):
         return False
     return subprocess.run(["systemctl", "is-active", "--quiet", unit],
                           capture_output=True).returncode == 0
+
+
+def _hopping_redirect():
+    """True/False for the UDP 20000:30000 -> 443 redirect, None unchecked.
+
+    A redirect range is not a listening socket, so scanning /proc for
+    20000 and 30000 would be a fake check. The NAT table is the only
+    place this can be seen, and it needs root and iptables.
+    """
+    if TEST_MODE or not shutil.which("iptables"):
+        return None
+    try:
+        result = subprocess.run(["iptables", "-t", "nat", "-S", "PREROUTING"],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return any("20000:30000" in line and "REDIRECT" in line
+               and "443" in line for line in result.stdout.splitlines())
 
 
 def ports_report():
@@ -2580,10 +3140,22 @@ def ports_report():
               if n in listening["tcp"] or n in listening["udp"]]
         mark = "up" if numbers and len(up) == len(numbers) else (
             "partly up" if up else "not listening")
-        if what.startswith("SlowDNS"):
+        if what.startswith("UDP 53 multiplexer"):
             # systemd-resolved holds 127.0.0.53:53 on every Ubuntu box, so
-            # port 53 alone proves nothing; only our unit does.
-            mark = "up" if _unit_active("vps-autoscript-slowdns") else "off"
+            # port 53 alone proves nothing; our unit has to be up too.
+            mark = ("up" if _unit_active(UDP53_UNIT) and 53 in listening["udp"]
+                    else "off")
+        elif what.startswith("Hysteria2 direct"):
+            # UDP specifically: TCP 443 is HAProxy and always listening.
+            mark = ("up" if _unit_active(HYSTERIA_UNIT)
+                    and 443 in listening["udp"] else "off")
+        elif what.startswith("Hysteria2 port hopping"):
+            redirect = _hopping_redirect()
+            mark = ("redirect present" if redirect
+                    else "not checked" if redirect is None
+                    else "redirect MISSING")
+        elif what.startswith("DNSTT server"):
+            mark = "up" if _unit_active(DNSTT_UNIT) else "off"
         print(f"{proto:<7} {ports:<28} {what}  [{mark}]")
 
 
@@ -2688,26 +3260,30 @@ def lock(state, kind, name):
         system_run(["usermod", "-L", name], check=False)
         for pid, _s, _c in ssh_sessions().get(name, ()):
             _terminate(pid)
+    elif kind == "hysteria":
+        render_hysteria(state)
     else:
         render_xray(state)
     print(f"locked {kind} {name} (unlock with: menu unlock {kind} {name})")
 
 
 def kick(state, kind="all", name=None):
-    """Drop live connections. SSH can be kicked per user; Xray cannot.
+    """Drop live connections, per user where the daemon allows it.
 
-    Xray has no API to close one user's connections, so kicking any Xray
-    account or protocol restarts Xray and drops every Xray user for a
-    second or two. Said here rather than pretended otherwise.
+    SSH sessions are terminated per user and Hysteria has a real per-user
+    kick in its stats API. Xray has no API to close one user's
+    connections, so kicking any Xray account or protocol restarts Xray
+    and drops every Xray user for a second or two. Said here rather than
+    pretended otherwise.
     """
     kind = "all" if (kind or "all") == "all" else normalize_kind(kind)
     if name and kind == "all":
         die("give a kind as well as a name, e.g. kick ssh alice")
     if name:
         find_account(state, kind, name)
-    kicked = 0
     if kind in ("all", "ssh"):
         sessions = ssh_sessions()
+        kicked = 0
         for acct in state["ssh"]:
             if name and acct["name"] != name:
                 continue
@@ -2715,7 +3291,24 @@ def kick(state, kind="all", name=None):
                 _terminate(pid)
                 kicked += 1
         print(f"terminated {kicked} SSH session(s)")
-    if kind != "ssh":
+    if kind in ("all", "hysteria"):
+        names = [name] if name else [a["name"]
+                                     for a in state.get("hysteria", [])
+                                     if is_active(a)]
+        if not names:
+            print("no Hysteria accounts to kick")
+        elif _hysteria_kick(state, names):
+            print(f"kicked Hysteria user(s): {', '.join(names)}")
+        elif TEST_MODE or unit_exists(HYSTERIA_UNIT):
+            # The API is the polite way; a restart is the one that always
+            # works, and it drops every Hysteria user, not just these.
+            system_run(["systemctl", "restart", HYSTERIA_UNIT], check=False)
+            print("Hysteria stats API did not answer, so Hysteria was "
+                  "restarted, which drops every Hysteria connection")
+        else:
+            print(f"{HYSTERIA_UNIT} is not installed, so there is nothing "
+                  f"to kick")
+    if kind == "all" or kind in PROTOCOLS:
         system_run(["systemctl", "restart", "xray"])
         print("Xray restarted, which drops every Xray connection "
               "(there is no per-user kick in the Xray API)")
@@ -3163,8 +3756,239 @@ def update_script(state, yes=False):
                 "--skip-dns-check"])
 
 
+# --- DNSTT (DNS tunnel to SSH) and the UDP 53 multiplexer ------------------
+#
+# UDP 53 belongs to the multiplexer, not to any one tunnel: non-DNS
+# traffic goes to Hysteria on 127.0.0.1:443, and TXT queries under the
+# delegated DNSTT zone go to dnstt-server on 127.0.0.1:10053, whose
+# upstream is SSH on 127.0.0.1:22. So DNSTT can be set up and taken away
+# without touching Hysteria on 53, and iodine SlowDNS cannot share the
+# port with either of them. DNSTT is slow and needs real NS delegation;
+# nothing here can create those records at the registrar.
+
+def _unit_state(unit):
+    if TEST_MODE:
+        return "unknown (test mode)"
+    if not unit_exists(unit):
+        return "not installed"
+    result = subprocess.run(["systemctl", "is-active", unit],
+                            capture_output=True, text=True)
+    return result.stdout.strip() or "unknown"
+
+
+def _unit_enabled(unit):
+    if TEST_MODE or not unit_exists(unit):
+        return False
+    return subprocess.run(["systemctl", "is-enabled", "--quiet", unit],
+                          capture_output=True).returncode == 0
+
+
+def _restart_present(unit):
+    """Restart a unit that exists; an absent one is the installer's job."""
+    if TEST_MODE or not unit_exists(unit):
+        return False
+    system_run(["systemctl", "restart", unit])
+    return True
+
+
+def _udp53_existing():
+    try:
+        with open(UDP53_CONFIG, encoding="utf-8") as fh:
+            config = json.load(fh)
+        return config if isinstance(config, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _mux_ipv4():
+    """The address the multiplexer listens on, else the route address."""
+    candidate = str(_udp53_existing().get("listen_ip") or "")
+    try:
+        parsed = ipaddress.ip_address(candidate)
+        # The multiplexer binds one specific address and refuses the
+        # wildcard, which would collide with systemd-resolved.
+        if isinstance(parsed, ipaddress.IPv4Address) and not parsed.is_unspecified:
+            return candidate
+    except ValueError:
+        pass
+    return server_ipv4()
+
+
+def _write_udp53(zone, required=True):
+    """The multiplexer's whole config, keeping its listen address."""
+    listen_ip = _mux_ipv4()
+    if not listen_ip:
+        if required:
+            die("cannot work out this server's IPv4 address for the UDP 53 "
+                "multiplexer; fix the network or write listen_ip into "
+                f"{UDP53_CONFIG} first")
+        print(f"warning: no server IPv4 known, so {UDP53_CONFIG} was "
+              f"left alone")
+        return None
+    config = {"listen_ip": listen_ip, "listen_port": 53,
+              "zone": zone or "", "dnstt": "127.0.0.1:10053",
+              "hysteria": "127.0.0.1:443"}
+    # No secret in here, and the multiplexer need not run as root.
+    atomic_write(UDP53_CONFIG, json.dumps(config, indent=2) + "\n", 0o644)
+    return config
+
+
+def _dnstt_pubkey():
+    try:
+        with open(f"{DNSTT_DIR}/server.pub", encoding="utf-8") as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+def _print_dnstt_records(ns, tns, ip, pubkey):
+    print("DNS records to create at your DNS provider (exact):")
+    print(f"  A    {tns}  ->  {ip or '<this server IPv4>'}")
+    print(f"  NS   {ns}  ->  {tns}")
+    print("  (no AAAA for either name, and no other record under "
+          f"{ns})")
+    print(f"DNSTT domain: {ns}")
+    print(f"public key:   {pubkey or 'missing'}")
+    print("upstream:     SSH on 127.0.0.1:22")
+    print("client: run dnstt-client against a DNS resolver on UDP 53 "
+          "with this domain and public key, listening locally (say "
+          "127.0.0.1:1080), then SSH to that local port with an ordinary "
+          "SSH account from this menu. It is a DNS tunnel: slow, and "
+          "only as good as the resolver in the middle.")
+
+
+def dnstt(state, action, ns=None, tns=None):
+    action = (action or "status").strip().lower()
+    if action == "show":
+        action = "status"
+    info = state.setdefault("dnstt", {})
+    if action == "status":
+        if info.get("enabled"):
+            print("DNSTT: enabled")
+        elif info.get("domain"):
+            print("DNSTT: set up but disabled (Hysteria on UDP 53 is "
+                  "unaffected)")
+        else:
+            print("DNSTT: not set up. UDP 53 is the multiplexer, so "
+                  "Hysteria on 53 works without it; set it up with: "
+                  "menu dnstt setup")
+        for unit in (DNSTT_UNIT, UDP53_UNIT, HYSTERIA_UNIT):
+            print(f"{unit}: {_unit_state(unit)}")
+        print(f"multiplexer zone: {_udp53_existing().get('zone') or '(none)'}")
+        if info.get("domain"):
+            ip = _mux_ipv4()
+            _print_dnstt_records(info["domain"], info.get("tns", ""),
+                                 None if ip == "0.0.0.0" else ip,
+                                 _dnstt_pubkey())
+        elif _dnstt_pubkey():
+            print(f"public key: {_dnstt_pubkey()}")
+        return
+    if action == "disable":
+        if TEST_MODE or unit_exists(DNSTT_UNIT):
+            system_run(["systemctl", "disable", "--now", DNSTT_UNIT],
+                       check=False)
+        # The unit is conditional on this file, so removing it is what
+        # keeps a stray "systemctl start" from reviving a tunnel the
+        # multiplexer no longer routes to. Keys and state stay, so
+        # setting it up again keeps the same public key.
+        try:
+            os.unlink(DNSTT_ENV)
+        except OSError:
+            pass
+        info["enabled"] = False
+        save_state(state)
+        _write_udp53("", required=False)
+        _restart_present(UDP53_UNIT)
+        print("DNSTT disabled and the multiplexer zone cleared; Hysteria "
+              "on UDP 53 keeps working. Keys kept, so setup again reuses "
+              "the same public key")
+        return
+    if action != "setup":
+        die("dnstt takes setup, status or disable")
+    domain = state["domain"].lower()
+    ns = (ns or f"t.{domain}").strip().lower().rstrip(".")
+    tns = (tns or f"tns.{domain}").strip().lower().rstrip(".")
+    for label, value in (("NS domain", ns), ("nameserver name", tns)):
+        if not DOMAIN_RE.match(value):
+            die(f"that {label} does not look like a domain: {value}")
+    if ns == domain:
+        die(f"refusing to delegate {domain} itself to DNSTT; use a "
+            f"subdomain such as t.{domain}")
+    if tns == ns or tns.endswith("." + ns):
+        die(f"the nameserver name {tns} must not be under the delegated "
+            f"zone {ns}: resolvers would need the zone to find the "
+            f"server that serves it")
+    ip = _mux_ipv4()
+    if not ip or ip == "0.0.0.0":
+        ip = server_ipv4()
+    if not ip:
+        die("cannot work out this server's IPv4 address, so there is no "
+            "honest A record to print")
+    if not TEST_MODE:
+        if not os.access(DNSTT_BIN, os.X_OK):
+            die(f"{DNSTT_BIN} is not present; rerun the installer before "
+                f"setting DNSTT up")
+        for unit in (DNSTT_UNIT, UDP53_UNIT):
+            if not unit_exists(unit):
+                die(f"unit {unit} is not installed; rerun the installer "
+                    f"before setting DNSTT up")
+    key, pub = f"{DNSTT_DIR}/server.key", f"{DNSTT_DIR}/server.pub"
+    if os.path.isfile(key) != os.path.isfile(pub):
+        die(f"only one of {key} and {pub} exists; restore the pair or "
+            f"remove both on purpose, because generating over half a "
+            f"keypair would silently change the public key clients hold")
+    if not os.path.isfile(key):
+        if not os.access(DNSTT_BIN, os.X_OK):
+            die(f"{DNSTT_BIN} is not present, so no DNSTT keypair can be "
+                f"generated")
+        os.makedirs(DNSTT_DIR, exist_ok=True)
+        # Run for real even in test mode when a binary is there: it only
+        # writes the two key files it was pointed at.
+        result = subprocess.run(
+            [DNSTT_BIN, "-gen-key", "-privkey-file", key,
+             "-pubkey-file", pub], capture_output=True, text=True,
+            timeout=30)
+        if result.returncode != 0 or not (os.path.isfile(key)
+                                          and os.path.isfile(pub)):
+            die("dnstt-server -gen-key failed: "
+                + (result.stdout + result.stderr).strip()[:300])
+    os.chmod(DNSTT_DIR, 0o700)
+    os.chmod(key, 0o600)
+    os.chmod(pub, 0o644)
+    pubkey = _dnstt_pubkey()
+    if not pubkey:
+        die(f"{pub} is empty; refusing to set DNSTT up without a public key")
+    if _unit_active("vps-autoscript-slowdns") or _unit_enabled(
+            "vps-autoscript-slowdns"):
+        print("iodine SlowDNS holds UDP 53 and cannot share it with the "
+              "multiplexer, so vps-autoscript-slowdns is being disabled")
+        system_run(["systemctl", "disable", "--now",
+                    "vps-autoscript-slowdns"], check=False)
+    atomic_write(DNSTT_ENV, f"DNSTT_DOMAIN={ns}\n", 0o644)
+    state["dnstt"] = {"domain": ns, "tns": tns, "enabled": True}
+    save_state(state)
+    _write_udp53(ns)
+    if not TEST_MODE:
+        system_run(["systemctl", "enable", "--now", DNSTT_UNIT])
+        _restart_present(UDP53_UNIT)
+        time.sleep(1)
+        for unit in (DNSTT_UNIT, UDP53_UNIT):
+            if not _unit_active(unit):
+                die(f"{unit} is not active after DNSTT setup; "
+                    f"see: journalctl -u {unit}")
+    print(f"DNSTT up on 127.0.0.1:10053 behind the UDP 53 multiplexer, "
+          f"upstream SSH 127.0.0.1:22. It answers nothing until these "
+          f"records exist and have propagated:")
+    _print_dnstt_records(ns, tns, ip, pubkey)
+
+
 def slowdns(state, action, extra=()):
     if action == "setup":
+        if unit_exists(UDP53_UNIT):
+            die("UDP 53 is the Hysteria/DNSTT multiplexer on this server, "
+                "so iodine cannot have the port as well. Use DNSTT "
+                "(menu dnstt setup) for a DNS tunnel, or remove the "
+                "multiplexer on purpose first")
         if not os.access(SLOWDNS_SETUP, os.X_OK):
             die(f"{SLOWDNS_SETUP} is not present; SlowDNS (iodine) is an "
                 f"optional installer extra and needs an NS delegation for "
@@ -3176,13 +4000,14 @@ def slowdns(state, action, extra=()):
     print(f"setup script: {'present' if os.path.isfile(SLOWDNS_SETUP) else 'absent'} "
           f"({SLOWDNS_SETUP})")
     print(f"UDP 53: {'listening' if 53 in ports['udp'] else 'not listening'}")
-    for unit in ("iodine", "vps-autoscript-slowdns", "dnstt"):
+    for unit in ("iodine", "vps-autoscript-slowdns", DNSTT_UNIT, UDP53_UNIT):
         if unit_exists(unit):
             result = subprocess.run(["systemctl", "is-active", unit],
                                     capture_output=True, text=True)
             print(f"{unit}: {result.stdout.strip()}")
-    print("SlowDNS here is iodine, set up on request; it is not dnstt and "
-          "it needs NS records delegating a subdomain to this server")
+    print("SlowDNS here is iodine, and it is not DNSTT. Where the UDP 53 "
+          "multiplexer is installed the port is Hysteria plus DNSTT, so "
+          "iodine stays off; see: menu dnstt status")
 
 
 def udp_status():
@@ -3190,20 +4015,33 @@ def udp_status():
     # udpgw is a TCP gateway carrying UDP, not a UDP listener.
     for proto, port, what in (("tcp", 7100, "udpgw"), ("tcp", 7200, "udpgw"),
                               ("tcp", 7300, "udpgw"), ("udp", 1194, "OpenVPN UDP"),
-                              ("udp", 8388, "Shadowsocks UDP")):
-        print(f"{proto} {port:<6} {what:<20} "
+                              ("udp", 8388, "Shadowsocks UDP"),
+                              ("udp", 443, "Hysteria2 direct")):
+        print(f"{proto} {port:<6} {what:<24} "
               f"{'listening' if port in ports[proto] else 'not listening'}")
-    print(f"udp {53:<6} {'SlowDNS (optional)':<20} "
+    # A 53 socket alone proves nothing (systemd-resolved has one), and a
+    # redirect range has no socket at all, so both are checked properly.
+    print(f"udp {53:<6} {'multiplexer':<24} {_unit_state(UDP53_UNIT)}"
+          f"  zone {_udp53_existing().get('zone') or '(none)'}")
+    print(f"udp {'10053':<6} {'DNSTT (loopback)':<24} {_unit_state(DNSTT_UNIT)}")
+    redirect = _hopping_redirect()
+    print(f"udp {'20000-30000':<6} {'Hysteria hopping':<24} "
+          + ("redirect to 443 present" if redirect
+             else "not checked" if redirect is None
+             else "redirect MISSING"))
+    print(f"udp {53:<6} {'iodine SlowDNS':<24} "
           f"{'listening' if _unit_active('vps-autoscript-slowdns') else 'off'}")
-    for unit in OPTIONAL_SERVICES + ["danted"]:
-        if ("udpgw" in unit or "udp" in unit or unit == "danted") \
+    for unit in dict.fromkeys(OPTIONAL_SERVICES + SERVICES):
+        if ("udpgw" in unit or "udp" in unit or "hysteria" in unit
+                or "dnstt" in unit or unit == "danted") \
                 and unit_exists(unit):
             result = subprocess.run(["systemctl", "is-active", unit],
                                     capture_output=True, text=True)
             print(f"{unit}: {result.stdout.strip()}")
-    print("UDP for clients is badvpn-udpgw through the SSH tunnel, plus "
-          "OpenVPN and Shadowsocks UDP; there is no separate proprietary "
-          "UDP daemon in this stack")
+    print("UDP for clients is Hysteria2 on 443, on 53 through the "
+          "multiplexer and by port hopping, DNSTT to SSH if it was set "
+          "up, badvpn-udpgw through the SSH tunnel, and OpenVPN and "
+          "Shadowsocks UDP")
 
 
 # --------------------------------------------------------------------------
@@ -3245,7 +4083,7 @@ def _ask_float_or_none(label):
             print(_warn(f"  {answer!r} is not a number — try again"))
 
 
-def _ask_kind(label="kind (ssh/vmess/vless/trojan/shadowsocks)"):
+def _ask_kind(label="kind (ssh/vmess/vless/trojan/shadowsocks/hysteria)"):
     return normalize_kind(_ask(label))
 
 
@@ -3348,19 +4186,32 @@ def _submenu(state, title, entries, note=""):
 
 
 _PROTO_TITLES = {"ssh": "SSH", "vmess": "VMESS", "vless": "VLESS",
-                 "trojan": "TROJAN", "shadowsocks": "SHADOWSOCKS"}
+                 "trojan": "TROJAN", "shadowsocks": "SHADOWSOCKS",
+                 "hysteria": "HYSTERIA2"}
 
 
 def _protocol_menu(state, kind):
     title = _PROTO_TITLES[kind]
     is_ssh = kind == "ssh"
-    limit_label = "session limit" if is_ssh else "IP limit"
+    # Hysteria counts devices, and the UDP 53 multiplexer hides the real
+    # client IP from it, so calling this an IP limit would be a lie.
+    limit_label = ("session limit" if is_ssh
+                   else "device limit" if kind == "hysteria" else "IP limit")
 
     def create():
         if is_ssh:
             _create_ssh_account(state)
             return
         name = _ask_username(state, kind)
+        if kind == "hysteria":
+            # Chosen, never silently random: a trial is the automatic one.
+            password = _ask_password()
+            days = _ask_int("days", 30)
+            add_hysteria(state, name, days,
+                         quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+                         ip_limit=_ask_int("device limit (0 = unlimited)", 0),
+                         password=password)
+            return
         # Trojan/Shadowsocks have a human password, so the seller gets to
         # choose it; VMess/VLESS identities are UUIDs and stay generated.
         password = (_ask_password(optional=True)
@@ -3387,7 +4238,9 @@ def _protocol_menu(state, kind):
 
     entries = [
         ("Create account", "", create),
-        ("Trial account", "auto name + password" if is_ssh else "auto name + secret", make_trial),
+        ("Trial account", "auto name + password"
+         if kind in ("ssh", "hysteria") else "auto name + secret",
+         make_trial),
         ("Renew account", "", lambda: renew(
             state, kind, _ask("username"), _ask_int("extra days", 30),
             reset_usage=_ask("reset usage? (y/N)").lower() == "y")),
@@ -3405,13 +4258,15 @@ def _protocol_menu(state, kind):
         ("Unlock account", "", lambda: unlock(
             state, kind, _ask("username"),
             reset_usage=_ask("reset usage too? (y/N)").lower() == "y")),
-        ("Kick user", "drop sessions",
+        ("Kick user", "drop devices" if kind == "hysteria" else "drop sessions",
          lambda: kick(state, kind, _ask("username (blank = all)") or None)),
         ("Expired accounts", "", lambda: expired_report(state)),
     ]
     count = _account_counts(state)[kind]
     _submenu(state, f"{title} MENU", entries,
-             note=f"{count} account(s)")
+             note=f"{count} account(s)"
+                  + (" · UDP 53/443 · hopping" if kind == "hysteria"
+                     else ""))
 
 
 def _openvpn_menu(state):
@@ -3442,12 +4297,19 @@ def _openvpn_menu(state):
         ("UDP status", "7100/7200/7300", udp_status),
         ("Ports", "", ports_report),
         ("SlowDNS status", "", lambda: slowdns(state, "status")),
-        ("SlowDNS setup", "needs NS records",
+        ("SlowDNS setup", "iodine, no mux",
          lambda: slowdns(state, "setup")),
+        ("DNSTT setup", "DNS tunnel to SSH", lambda: dnstt(
+            state, "setup",
+            ns=_ask("delegated domain", f"t.{state['domain']}"),
+            tns=_ask("nameserver name", f"tns.{state['domain']}"))),
+        ("DNSTT status", "records + key", lambda: dnstt(state, "status")),
+        ("DNSTT disable", "keeps Hysteria 53",
+         lambda: dnstt(state, "disable")),
         ("Restart services", "", restart_services),
     ]
     _submenu(state, "OPENVPN & UDP MENU", entries,
-             note="TCP/UDP 1194 · udpgw · SlowDNS")
+             note="TCP/UDP 1194 · udpgw · DNSTT")
 
 
 def _accounts_menu(state):
@@ -3460,7 +4322,7 @@ def _accounts_menu(state):
         ("Check quota / limits", "", lambda: check_limit_report(state)),
         ("Expired / expiring", "", lambda: expired_report(state)),
         ("Remove expired", "", lambda: prune(state)),
-        ("Enforce limits now", "quota + IP", lambda: enforce(state)),
+        ("Enforce limits now", "quota/IP/devices", lambda: enforce(state)),
         ("Kick online users", "", lambda: kick(
             state, _ask("kind or all", "all"),
             _ask("username (blank = all)") or None)),
@@ -3555,7 +4417,9 @@ def interactive(state):
         ("Trojan", "WS · gRPC", lambda: _protocol_menu(state, "trojan")),
         ("Shadowsocks", "WS · 8388",
          lambda: _protocol_menu(state, "shadowsocks")),
-        ("OpenVPN & UDP", "1194 · udpgw", lambda: _openvpn_menu(state)),
+        ("Hysteria2", "UDP 53/443 · hopping",
+         lambda: _protocol_menu(state, "hysteria")),
+        ("OpenVPN & UDP", "1194 · DNSTT", lambda: _openvpn_menu(state)),
         ("All Accounts", "online · quota", lambda: _accounts_menu(state)),
         ("System & Tools", "ports · cert", lambda: _system_menu(state)),
         ("Backup & Restore", "rclone", lambda: _backup_menu(state)),
@@ -3589,7 +4453,9 @@ def init_state(domain, force=False):
     if os.path.isfile(STATE_PATH) and os.path.getsize(STATE_PATH) and not force:
         die(f"{STATE_PATH} already exists; refusing to throw its accounts "
             f"away (use init --force, or render to keep them)")
-    state = {"version": 2, "domain": domain, "ssh": [], "xray": []}
+    state = {"version": 2, "domain": domain, "ssh": [], "xray": [],
+             "hysteria": [], "dnstt": {},
+             "hysteria_stats_secret": secrets.token_urlsafe(32)}
     # One seeded account per protocol, so the owner has working links on
     # day one and Shadowsocks has a real user to render. They are ordinary
     # accounts: metered, expiring, and deletable with delete <proto> admin.
@@ -3599,6 +4465,10 @@ def init_state(domain, force=False):
             "expiry": expiry_date(30), **new_account_fields()})
     save_state(state)
     render_xray(state, restart=False)
+    # No seeded Hysteria account: an empty userpass map renders a random
+    # throwaway user, so the daemon can start without anybody holding a
+    # password the owner never chose.
+    render_hysteria(state, restart=False)
     return state
 
 
@@ -3612,12 +4482,17 @@ def build_parser():
             p.add_argument("--quota-gb", type=float, default=0,
                            help="traffic quota in GB, 0 = unlimited")
         p.add_argument("--ip-limit", type=int, default=0,
-                       help="distinct IPs (SSH: sessions), 0 = unlimited")
+                       help="distinct IPs (SSH: sessions, Hysteria: "
+                            "devices), 0 = unlimited")
 
     p = sub.add_parser("init"); p.add_argument("domain")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("render"); p.add_argument("--no-restart",
                                                  action="store_true")
+    p = sub.add_parser("render-hysteria")
+    p.add_argument("--no-restart", action="store_true",
+                   help="write hysteria.yaml without restarting the unit "
+                        "(a missing unit is never an error)")
     sub.add_parser("refresh-openvpn-clients")
     p = sub.add_parser("list"); p.add_argument("--brief", action="store_true")
     p = sub.add_parser("show"); p.add_argument("kind"); p.add_argument("name")
@@ -3627,6 +4502,15 @@ def build_parser():
     p = sub.add_parser("add-xray"); p.add_argument("protocol")
     p.add_argument("name"); p.add_argument("days", type=int); limits(p)
     p.add_argument("--password", help="Trojan/Shadowsocks password of your choice; blank/omitted generates one")
+    p = sub.add_parser("add-hysteria", aliases=["add-hy2"])
+    p.add_argument("name"); p.add_argument("days", type=int); limits(p)
+    p.add_argument("--password",
+                   help="password of your choice; omitted generates one "
+                        "and prints it on the card, as add-ssh does")
+    p = sub.add_parser("dnstt")
+    p.add_argument("action", choices=("setup", "status", "show", "disable"))
+    p.add_argument("--ns", help="delegated domain (default t.<domain>)")
+    p.add_argument("--tns", help="nameserver name (default tns.<domain>)")
     p = sub.add_parser("trial"); p.add_argument("kind")
     p.add_argument("days", type=int, nargs="?", default=1); limits(p)
     p = sub.add_parser("delete"); p.add_argument("kind"); p.add_argument("name")
@@ -3712,12 +4596,17 @@ def main(argv=None):
     command = {"check-login": "online", "quota": "check-limit",
                "xp": "expired", "tendang": "kick",
                "delete-expired": "prune", "addhost": "change-domain",
+               "add-hy2": "add-hysteria",
                "autoreboot": "reboot-settings"}.get(args.command,
                                                      args.command)
     if command is None:
         interactive(state)
     elif command == "render":
         render_xray(state, restart=not args.no_restart)
+    elif command == "render-hysteria":
+        restarted = render_hysteria(state, restart=not args.no_restart)
+        print(f"{HYSTERIA_CONFIG} written"
+              + (f", {HYSTERIA_UNIT} restarted" if restarted else ""))
     elif command == "refresh-openvpn-clients":
         for path in ensure_openvpn_client_files(state):
             print(path)
@@ -3730,6 +4619,11 @@ def main(argv=None):
     elif command == "add-xray":
         add_xray(state, args.protocol, args.name, args.days,
                  args.quota_gb, args.ip_limit, password=args.password)
+    elif command == "add-hysteria":
+        add_hysteria(state, args.name, args.days, args.quota_gb,
+                     args.ip_limit, password=args.password)
+    elif command == "dnstt":
+        dnstt(state, args.action, ns=args.ns, tns=args.tns)
     elif command == "trial":
         trial(state, args.kind, args.days, args.quota_gb, args.ip_limit)
     elif command == "delete":
