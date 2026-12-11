@@ -826,8 +826,11 @@ class Panel:
                  "<i>Shown by SSH apps when a user connects.</i>"]
         if notice:
             lines += ["", notice]
+        # The stored banner is HTML for tunnel apps; show the plain text
+        # here (escaped, so its tags can never break Telegram's parser).
         lines += ["", "🟢 Enabled" if enabled else "⚪ Disabled",
-                  "", f"<pre>{esc(text.rstrip())}</pre>"]
+                  "<i>Colours show in SSH tunnel apps.</i>",
+                  "", f"<pre>{esc(self.mg.banner_plain(text).rstrip())}</pre>"]
         rows = [[btn("⌨️ Edit banner", "banner|edit")],
                 [btn("♻️ Reset to default", "banner|reset")],
                 [btn("⏻ Disable" if enabled else "✅ Enable",
@@ -967,8 +970,9 @@ class Panel:
             if error:
                 lines += [f"🟡 {esc(error)}", ""]
             lines.append("Send the whole new banner as one message.\n"
-                         "<i>Line breaks are kept. No ANSI colours; "
-                         "4096 bytes max.</i>")
+                         "<i>Tunnel apps render HTML: end each line with "
+                         "&lt;br&gt;, colour with &lt;font color=\"#00E5FF\"&gt;, "
+                         "bold with &lt;b&gt;. 4096 bytes max.</i>")
             return fit(lines), kb([btn("✖️ Cancel", "cancel")])
         proto = flow["proto"]
         if flow["type"] in ("limits", "trial"):

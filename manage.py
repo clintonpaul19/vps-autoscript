@@ -48,6 +48,7 @@ import fcntl
 import getpass
 import grp
 import hashlib
+import html
 import ipaddress
 import json
 import os
@@ -126,35 +127,42 @@ PAYLOAD_UNIT = "vps-autoscript-ssh-payload"
 BANNER_PATH = os.environ.get("VPS_AUTOSCRIPT_BANNER", f"{ETC_DIR}/banner.txt")
 BANNER_SAVED_PATH = os.environ.get(
     "VPS_AUTOSCRIPT_BANNER_SAVED", f"{ETC_DIR}/banner.saved.txt")
+BANNER_PLAIN_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_BANNER_PLAIN", f"{ETC_DIR}/banner.plain.txt")
 SSH_ACCOUNTING_PATH = os.environ.get(
     "VPS_AUTOSCRIPT_SSH_ACCOUNTING", f"{ETC_DIR}/ssh-accounting.json")
-# The default SSH connection banner, exactly as install.sh writes it on a
-# fresh install (a rerun never overwrites an operator's own banner; the
-# old one-line default is upgraded). Framed, but kept narrow and free of
-# ANSI colour so phone SSH apps show it cleanly.
-DEFAULT_BANNER = """╔════════════════════════════════════════════╗
-║  ✦ VPS-AUTOSCRIPT  ·  techclin             ║
-║  Premium Tunnel Server                     ║
-╠════════════════════════════════════════════╣
-║  ✓ Welcome — you are connected!            ║
-║                                            ║
-║  SERVER RULES                              ║
-║  ✘ No hacking or cracking                  ║
-║  ✘ No DDoS or port scanning                ║
-║  ✘ No spam, fraud or abuse                 ║
-║  ✘ No illegal activity                     ║
-║  ✘ No sharing / multi-login abuse          ║
-║                                            ║
-║  ⚠ Abuse = account banned without          ║
-║    warning or refund.                      ║
-╠════════════════════════════════════════════╣
-║  💬 Telegram group:                        ║
-║  https://t.me/+KfbiD7eYYME5Y2Y0            ║
-║                                            ║
-║  Enjoy your connection! 🚀                 ║
-╚════════════════════════════════════════════╝
+# The default SSH connection banner. Tunnel apps (DarkTunnel, HTTP
+# Injector and friends) render the server message as Android HTML:
+# plain newlines collapse into one paragraph -- proven in DarkTunnel,
+# where a boxed unicode banner ran together with no colour -- so every
+# line ends in <br> and colours are <font> tags, bright on a dark log.
+# No box frame: proportional phone fonts break it. OpenSSH (admin,
+# terminal) gets banner.plain.txt instead, the same text with the tags
+# stripped, regenerated on every banner change. A rerun never
+# overwrites an operator's own banner; only the exact old defaults
+# (the one-liner and the boxed one, by hash) are upgraded.
+DEFAULT_BANNER = """<font color="#00E5FF"><b>✦ VPS-AUTOSCRIPT ✦</b></font><br>
+<font color="#B388FF"><b>Premium Tunnel Server · techclin</b></font><br>
+<font color="#00E5FF">━━━━━━━━━━━━━━━━━━━━</font><br>
+<font color="#00E676"><b>✓ Welcome — you are connected!</b></font><br>
+<br>
+<font color="#FFD600"><b>⚠ SERVER RULES</b></font><br>
+<font color="#FF5252"><b>✘</b></font> <font color="#FFFFFF">No hacking or cracking</font><br>
+<font color="#FF5252"><b>✘</b></font> <font color="#FFFFFF">No DDoS or port scanning</font><br>
+<font color="#FF5252"><b>✘</b></font> <font color="#FFFFFF">No spam, fraud or abuse</font><br>
+<font color="#FF5252"><b>✘</b></font> <font color="#FFFFFF">No illegal activity</font><br>
+<font color="#FF5252"><b>✘</b></font> <font color="#FFFFFF">No sharing / multi-login abuse</font><br>
+<br>
+<font color="#FF5252"><b>Abuse = account banned without warning or refund.</b></font><br>
+<font color="#00E5FF">━━━━━━━━━━━━━━━━━━━━</font><br>
+<font color="#40C4FF"><b>💬 Telegram group</b></font><br>
+<font color="#00E5FF"><b>https://t.me/+KfbiD7eYYME5Y2Y0</b></font><br>
+<br>
+<font color="#00E676"><b>Enjoy your connection! 🚀</b></font><br>
 """
 OLD_DEFAULT_BANNER = "Authorised tunnel accounts only.\n"
+OLD_BOXED_BANNER_SHA256 = (
+    "855f78afba61b423aec06c52162478ad2c57b9faf35722e2f8bebfb1b27cb01d")
 
 SS_METHOD = "aes-256-gcm"
 # Xray protocols only. Hysteria2 is a separate daemon with its own
@@ -310,7 +318,57 @@ def _check_banner(text):
         die("banner is too long (4096 bytes max; phone apps truncate more)")
     if any(ord(c) < 32 and c not in "\n\t" for c in text):
         die("banner must not contain control characters or ANSI escapes")
+    # HTML is the point (<br>, <font color>, <b>), but nothing that
+    # loads or runs anything in an app that renders it.
+    if re.search(r"<\s*(script|iframe|img|object|embed|form|input|style|"
+                 r"link|meta|video|audio)\b|\bon\w+\s*=|javascript:",
+                 text, re.I):
+        die("banner may use <br>, <font color>, <b> and <i>, not scripts, "
+            "images or event handlers")
     return text if text.endswith("\n") else text + "\n"
+
+
+def banner_plain(text):
+    """The banner as a terminal should see it: <br> becomes a newline,
+    every other tag is stripped, entities are unescaped."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"<br\s*/?>[ \t]*\n?", "\n", text, flags=re.I)
+    text = re.sub(r"</(p|div|h[1-6])\s*>[ \t]*\n?", "\n", text, flags=re.I)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _is_old_default_banner(text):
+    return (text == OLD_DEFAULT_BANNER or hashlib.sha256(
+        text.encode("utf-8")).hexdigest() == OLD_BOXED_BANNER_SHA256)
+
+
+def ensure_banner():
+    """Installer entry point: fresh box or an exact old default gets the
+    current default, a custom or disabled banner is kept (a disabled
+    old default is upgraded in its saved text, still disabled), and the
+    plain OpenSSH copy is always regenerated. No service restart here:
+    the installer restarts SSH and Dropbear right after."""
+    try:
+        current = open(BANNER_PATH, encoding="utf-8").read()
+    except OSError:
+        current = None
+    if current is None or _is_old_default_banner(current):
+        current = DEFAULT_BANNER
+        atomic_write(BANNER_PATH, current, 0o644)
+    elif not current.strip():  # disabled: upgrade only an old default
+        try:
+            saved = open(BANNER_SAVED_PATH, encoding="utf-8").read()
+        except OSError:
+            saved = ""
+        if _is_old_default_banner(saved):
+            atomic_write(BANNER_SAVED_PATH, DEFAULT_BANNER, 0o644)
+    atomic_write(BANNER_PLAIN_PATH,
+                 banner_plain(current) if current.strip() else "", 0o644)
+    return current
 
 
 def set_banner(text):
@@ -320,6 +378,7 @@ def set_banner(text):
     Dropbear sessions survive."""
     text = _check_banner(text)
     atomic_write(BANNER_PATH, text, 0o644)
+    atomic_write(BANNER_PLAIN_PATH, banner_plain(text), 0o644)
     _reload_banner()
     return text
 
@@ -333,8 +392,11 @@ def banner_action(action, text=None):
     if action in ("show", "view", "status"):
         enabled, current = read_banner()
         print(f"banner {'enabled' if enabled else 'DISABLED'} ({BANNER_PATH})")
-        print(current, end="" if current.endswith("\n") else "\n")
+        print("(colours show in SSH tunnel apps; this is the plain text)")
+        print(banner_plain(current), end="")
         return current
+    if action == "ensure":
+        return ensure_banner()
     if action == "reset":
         set_banner(DEFAULT_BANNER)
         print("banner reset to the vps-autoscript default")
@@ -343,6 +405,7 @@ def banner_action(action, text=None):
         _enabled, current = read_banner()
         atomic_write(BANNER_SAVED_PATH, _check_banner(current), 0o644)
         atomic_write(BANNER_PATH, "", 0o644)
+        atomic_write(BANNER_PLAIN_PATH, "", 0o644)
         _reload_banner()
         print("banner disabled (text kept; enable restores it)")
         return ""
@@ -355,7 +418,7 @@ def banner_action(action, text=None):
         set_banner(text)
         print("banner updated; new SSH connections see it at once")
         return text
-    die("banner action must be show, set, reset, enable or disable")
+    die("banner action must be show, set, reset, enable, disable or ensure")
 
 
 def check_limit(ip_limit):
@@ -5221,7 +5284,8 @@ def _banner_menu(state):
     def edit():
         _enabled, current = read_banner()
         print(current)
-        print(_dim("  Type the new banner, line by line."))
+        print(_dim("  Type the new banner, line by line. Tunnel apps render"))
+        print(_dim('  HTML: end lines with <br>, colour with <font color="#00E5FF">.'))
         print(_dim("  END on its own line saves, CANCEL keeps the old one."))
         lines = []
         while True:
@@ -5434,7 +5498,7 @@ def build_parser():
                                     "or a hidden prompt, never from argv")
     p = sub.add_parser("banner")
     p.add_argument("action", nargs="?", default="show",
-                   choices=("show", "set", "reset", "enable", "disable"))
+                   choices=("show", "set", "reset", "enable", "disable", "ensure"))
     p.add_argument("--file", help="banner text file for set (- = stdin)")
     p = sub.add_parser("uninstall"); p.add_argument("--yes", action="store_true")
     return parser
@@ -5449,6 +5513,15 @@ def main(argv=None):
         return 0
     if args.command == "restore":
         restore(args.path)  # works before any state exists
+        return 0
+    if args.command == "banner":  # independent of state; installer uses it
+        text = None
+        if args.action == "set":
+            if not args.file:
+                die("banner set needs --file PATH (or --file - for stdin)")
+            text = (sys.stdin.read() if args.file == "-"
+                    else open(args.file, encoding="utf-8").read())
+        banner_action(args.action, text)
         return 0
     state = load_state()
     command = {"check-login": "online", "quota": "check-limit",
@@ -5561,14 +5634,6 @@ def main(argv=None):
         reboot_settings(args.action, args.time)
     elif command == "setup-telegram":
         setup_telegram(args.admins)
-    elif command == "banner":
-        text = None
-        if args.action == "set":
-            if not args.file:
-                die("banner set needs --file PATH (or --file - for stdin)")
-            text = (sys.stdin.read() if args.file == "-"
-                    else open(args.file, encoding="utf-8").read())
-        banner_action(args.action, text)
     elif command == "uninstall":
         uninstall(state, args.yes)
     return 0

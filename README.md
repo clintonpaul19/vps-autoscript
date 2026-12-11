@@ -67,8 +67,10 @@ login, member list, quota and limits, lock, kick, expired accounts.
 - **Accounts** — you choose the username and password. Quota, IP/device
   limits, expiry, trial accounts, online users. SSH GB quota is real:
   per-session socket traffic, enforced within about a second.
-- **Banner Message** — premium SSH welcome/rules banner by default.
-  View, edit, reset, enable or disable it in the menu or Telegram.
+- **Banner Message** — coloured SSH welcome/rules banner by default,
+  HTML so DarkTunnel / HTTP Injector show every rule on its own line
+  (plain text for terminal SSH). View, edit, reset, enable or disable
+  it in the menu or Telegram.
 - **Tools** — backup and restore, change domain, fix cert, speedtest,
   bandwidth, ports, restart, update, uninstall.
 - **Telegram panel** (optional, admins only) — buttons, not commands:

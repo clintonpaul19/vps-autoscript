@@ -43,9 +43,9 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/vps-a
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py or udp53_mux.py changes.
-MANAGE_SHA256="eafe6cd2e301cce6989e3b96bf31fa14e7c0fce40be087aaa8a768c26c0fa8d2"
+MANAGE_SHA256="0251e39d412e573a1608499b919fe3f5e412aff6369b46689287ede9a15b08eb"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="87b736f9da00b2b9f38acbfd0c91865e07d7403aad8f4d1ba6058d8baf954892"
+TELEGRAM_SHA256="927f08d399a0c8b74e5350c387dc5eedd1b367a133e84487bc177025f0036867"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 
@@ -341,35 +341,14 @@ EOF
 # Root login is left exactly as found. Tunnel users get /bin/false.
 getent group vps-tunnel >/dev/null || groupadd vps-tunnel
 grep -qx '/bin/false' /etc/shells || echo '/bin/false' >> /etc/shells
-# Default premium connection banner. A rerun never overwrites an
-# operator's own banner (or a disabled empty one); only a missing file
-# or the old one-line default gets the current default.
-if [[ ! -e "$STATE_DIR/banner.txt" ]] || [[ "$(cat "$STATE_DIR/banner.txt")" == "Authorised tunnel accounts only." ]]; then
-cat > "$STATE_DIR/banner.txt" <<'EOF'
-╔════════════════════════════════════════════╗
-║  ✦ VPS-AUTOSCRIPT  ·  techclin             ║
-║  Premium Tunnel Server                     ║
-╠════════════════════════════════════════════╣
-║  ✓ Welcome — you are connected!            ║
-║                                            ║
-║  SERVER RULES                              ║
-║  ✘ No hacking or cracking                  ║
-║  ✘ No DDoS or port scanning                ║
-║  ✘ No spam, fraud or abuse                 ║
-║  ✘ No illegal activity                     ║
-║  ✘ No sharing / multi-login abuse          ║
-║                                            ║
-║  ⚠ Abuse = account banned without          ║
-║    warning or refund.                      ║
-╠════════════════════════════════════════════╣
-║  💬 Telegram group:                        ║
-║  https://t.me/+KfbiD7eYYME5Y2Y0            ║
-║                                            ║
-║  Enjoy your connection! 🚀                 ║
-╚════════════════════════════════════════════╝
-EOF
-fi
-chmod 644 "$STATE_DIR/banner.txt"
+# Default premium connection banner, owned by manage.py so installer,
+# menu and Telegram can never disagree. Tunnel apps render the server
+# message as HTML (plain newlines collapse), so banner.txt is coloured
+# HTML with <br> per line for Dropbear, and banner.plain.txt is the same
+# text stripped for OpenSSH terminals. A rerun keeps a custom or disabled
+# banner; only a missing file or an exact old default is upgraded.
+python3 "$LIB_DIR/manage.py" banner ensure
+chmod 644 "$STATE_DIR/banner.txt" "$STATE_DIR/banner.plain.txt"
 cat > /etc/ssh/sshd_config.d/99-vps-autoscript.conf <<EOF
 Port 22
 Port 2222
@@ -378,7 +357,7 @@ PasswordAuthentication yes
 AllowTcpForwarding yes
 ClientAliveInterval 60
 ClientAliveCountMax 3
-Banner $STATE_DIR/banner.txt
+Banner $STATE_DIR/banner.plain.txt
 EOF
 sshd -t
 # Ubuntu 24.04 socket-activates SSH: ssh.socket holds port 22 alone and
