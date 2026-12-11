@@ -33,7 +33,8 @@
 # WebSocket, authenticated SOCKS5, UDP gateway on 7100/7200/7300,
 # vnstat, fail2ban, chrony, haveged, sysstat,
 # rclone for backups, UFW, BBR, swap, and systemd timers for limit
-# enforcement, expiry pruning, autobackup and optional daily reboot.
+# enforcement, expiry pruning, autobackup, and optional auto
+# reboot (6h/12h/24h/30d, off by default, owned by manage.py).
 #
 # Supported: Ubuntu 22.04 and 24.04, x86_64 (fresh VPS recommended; other
 # architectures are refused before anything is changed, because the
@@ -48,9 +49,9 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/vps-a
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py or udp53_mux.py changes.
-MANAGE_SHA256="fca77033830a9c0253620cddae5ac202c2c9a2f45832100fe19a96e10951624c"
+MANAGE_SHA256="d861e721ba304cc335076132b001c75a9c5a9cb8fb4e3157a9df0e65418c80be"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="9da7c18b5ca4839b138b3c075cbdf5fbe15247030a0ab944a0b37ac232a35c10"
+TELEGRAM_SHA256="b0db9e6a0c8d382ac8f6ce2f674b6d3182ee895ae4f030ef895fa46cb0868b0c"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 
@@ -1710,9 +1711,10 @@ ExecStart=$LIB_DIR/manage.py limit-speed apply
 [Install]
 WantedBy=multi-user.target
 EOF
-# Telegram bot and daily reboot exist but are NOT enabled: the bot needs
-# a token the operator supplies, and rebooting a server daily is a
-# choice, not a default. The menu switches both on.
+# The Telegram bot exists but is NOT enabled: it needs a token the
+# operator supplies. Auto reboot units are not written here at all --
+# manage.py owns them dynamically (see "auto-reboot ensure" below), so
+# a rerun can never overwrite the operator's interval with a default.
 cat > /etc/systemd/system/vps-autoscript-telegram.service <<EOF
 [Unit]
 Description=vps-autoscript Telegram bot
@@ -1729,25 +1731,6 @@ PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
-EOF
-cat > /etc/systemd/system/vps-autoscript-reboot.service <<'EOF'
-[Unit]
-Description=Daily reboot (vps-autoscript, optional)
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/systemctl reboot
-EOF
-cat > /etc/systemd/system/vps-autoscript-reboot.timer <<'EOF'
-[Unit]
-Description=Daily reboot at 04:00 server time (vps-autoscript, optional)
-
-[Timer]
-OnCalendar=*-*-* 04:00:00
-Persistent=false
-
-[Install]
-WantedBy=timers.target
 EOF
 
 # Log cleaning, the logrotate way. copytruncate because Xray keeps the
@@ -1773,6 +1756,10 @@ cat > /etc/logrotate.d/vps-autoscript <<EOF
 EOF
 
 systemctl daemon-reload
+# Auto reboot, through manage.py: fresh box stays off with no units, a
+# rerun keeps the stored 6h/12h/24h/30d choice and a healthy timer's
+# countdown, and an enabled legacy daily timer migrates to 24h.
+AUTO_REBOOT_SUMMARY="$("$LIB_DIR/manage.py" auto-reboot ensure)"
 systemctl enable --now vps-autoscript-stunnel ssh-ws ovpn-ws \
     vps-autoscript-ssh-payload \
     vps-autoscript-udpgw@7100 vps-autoscript-udpgw@7200 \
@@ -1981,7 +1968,7 @@ Hysteria2:     UDP 443 direct, UDP 20000-30000 port hopping, and
 DNSTT:         $DNSTT_SUMMARY
 SlowDNS:       iodine is retired; UDP 53 is the multiplexer above
 Telegram bot:  off until a token is set in the menu
-Daily reboot:  off until switched on in the menu
+Auto reboot:   $AUTO_REBOOT_SUMMARY
 Downloads:     https://$DOMAIN/clients-$DOWNLOAD_TOKEN/client-tcp.ovpn
                https://$DOMAIN/clients-$DOWNLOAD_TOKEN/client-udp.ovpn
                (token kept in $STATE_DIR/download-token; treat the

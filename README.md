@@ -41,8 +41,8 @@ Type `menu` after installing. It looks like this (in colour):
 │  3  VLESS  WS · gRPC                │ 10  System & Tools  ports · cert     │
 │  4  Trojan  WS · gRPC               │ 11  Backup & Restore  rclone         │
 │  5  Shadowsocks  WS · 8388          │ 12  Telegram Bot  panel              │
-│  6  Hysteria2  UDP 53/443 · hopping │ 13  Banner Message  SSH welcome      │
-│  7  DNSTT  DNS tunnel · UDP 53      │                                      │
+│  6  Hysteria2  UDP 53/443 · hopping │ 13  Banner Message                   │
+│  7  DNSTT  DNS tunnel · UDP 53      │ 14  Auto Reboot                      │
 ├────────────────────────────────────────────────────────────────────────────┤
 │  0  Exit                                                                   │
 ╰────────────────────────────────────────────────────────────────────────────╯
@@ -73,6 +73,10 @@ login, member list, quota and limits, lock, kick, expired accounts.
   HTML so DarkTunnel / HTTP Injector show every rule on its own line
   (plain text for terminal SSH). View, edit, reset, enable or disable
   it in the menu or Telegram.
+- **Auto Reboot** — off by default, on the main menu and in
+  Telegram: every 6, 12 or 24 hours, or every 30 days, with
+  the VPS timezone, the next reboot and a countdown. Counted
+  from when you switch it on, then from each boot.
 - **Tools** — backup and restore, change domain, fix cert, bandwidth,
   ports, restart, update, uninstall.
 - **Speedtest** — the **official Speedtest.net by Ookla** test, in the
