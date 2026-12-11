@@ -29,7 +29,7 @@ set -Eeuo pipefail
 REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/clintonpaul19/vps-autoscript/main}"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py or telegram_bot.py changes.
-MANAGE_SHA256="0af3caae22a0ba5cecc4ddbd4337e3db1fc8321141b0924001406b8599a8db32"
+MANAGE_SHA256="1340b38ec5bacf6f9e604db9f05430dd64412d6b155fe7e47ce7edcecf94eba4"
 WS_SHA256="361dc3fa20555cf47856076dd5f22de8c5e79a939075dab6d5adaad8c78b68aa"
 TELEGRAM_SHA256="44e4eaeaf9373a2cef3ea0983e48c1a142700f75631f76e70158f5c2a4aac7e2"
 

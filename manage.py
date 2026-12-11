@@ -3,8 +3,10 @@
 
 Original code. One JSON state file is the source of truth; the Xray config
 is rendered from that state, tested with the xray binary when present, and
-only then moved into place. Nothing here phones home: the only network
-calls are the ones an operator explicitly asks for (certbot, a DNS check).
+only then moved into place. No licence or IP check and no phone-home; the
+only unasked network call is a cached city/ISP lookup for the menu
+dashboard, refreshed in the background at most weekly and switched off
+with VPS_AUTOSCRIPT_NO_GEO=1.
 
 Layout this file expects (created by install.sh):
 
@@ -46,6 +48,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -214,6 +218,513 @@ def check_limit(ip_limit):
     if ip_limit < 0:
         die("ip limit must not be negative (0 means unlimited)")
     return int(ip_limit)
+
+
+# --------------------------------------------------------------------------
+# Terminal UI: one theme, boxed dashboards, no dependencies
+#
+# Everything here is presentation only. Colour is used only on a real
+# terminal (NO_COLOR and TERM=dumb switch it off), boxes are sized to the
+# terminal and capped at 80 columns so a phone SSH client and a wide
+# desktop both get the same tidy panel, and slow lookups are cached or
+# done in the background so the menu opens instantly on a 1 vCPU box.
+# --------------------------------------------------------------------------
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_UI_CACHE = {}
+
+
+def _colour():
+    return (sys.stdout.isatty() and "NO_COLOR" not in os.environ
+            and os.environ.get("TERM", "") != "dumb")
+
+
+def _paint(text, *codes):
+    if not _colour() or not codes:
+        return str(text)
+    return "\x1b[" + ";".join(str(c) for c in codes) + f"m{text}\x1b[0m"
+
+
+# Theme: cyan frames, white headings, green "good", amber numbers, red
+# only for things that are actually wrong.
+def _frame(text):
+    return _paint(text, 36)
+
+
+def _head(text):
+    return _paint(text, 1, 97)
+
+
+def _accent(text):
+    return _paint(text, 1, 36)
+
+
+def _good(text):
+    return _paint(text, 32)
+
+
+def _warn(text):
+    return _paint(text, 33)
+
+
+def _bad(text):
+    return _paint(text, 1, 31)
+
+
+def _dim(text):
+    return _paint(text, 90)
+
+
+def _num(text):
+    return _paint(text, 1, 33)
+
+
+def _vlen(text):
+    return len(_ANSI_RE.sub("", str(text)))
+
+
+def _clip(text, width):
+    text = str(text)
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    return text[:max(0, width - 1)].rstrip() + "…"
+
+
+def _pad(text, width):
+    return str(text) + " " * max(0, width - _vlen(text))
+
+
+def _term_width():
+    try:
+        columns = shutil.get_terminal_size((80, 24)).columns
+    except (OSError, ValueError):
+        columns = 80
+    return max(40, min(80, columns))
+
+
+def _box(title, rows, width=None, style="round"):
+    """A titled box. Rows are strings, already sized by the caller;
+    anything still too long is wrapped rather than breaking the frame."""
+    width = width or _term_width()
+    inner = width - 4
+    tl, tr, bl, br, hz, vt = (("╔", "╗", "╚", "╝", "═", "║")
+                              if style == "double"
+                              else ("╭", "╮", "╰", "╯", "─", "│"))
+    label = f" {title} " if title else ""
+    top = tl + hz + label + hz * max(0, width - 3 - len(label)) + tr
+    if title:
+        top = (_frame(tl + hz) + " " + _head(title) + " "
+               + _frame(hz * max(0, width - 5 - len(title)) + tr))
+    else:
+        top = _frame(top)
+    lines = [top]
+    for row in rows:
+        if row is None:
+            lines.append(_frame("├" if style != "double" else "╠")
+                         + _frame(hz * (width - 2))
+                         + _frame("┤" if style != "double" else "╣"))
+            continue
+        pieces = [row]
+        if _vlen(row) > inner and "\x1b[" not in str(row):
+            pieces = textwrap.wrap(str(row), inner) or [""]
+        for piece in pieces:
+            if _vlen(piece) > inner:  # coloured and still long: hard clip
+                piece = _clip(_ANSI_RE.sub("", str(piece)), inner)
+            lines.append(f"{_frame(vt)} {_pad(piece, inner)} {_frame(vt)}")
+    lines.append(_frame(bl + hz * (width - 2) + br))
+    return lines
+
+
+def _print_box(title, rows, width=None, style="round"):
+    print("\n".join(_box(title, rows, width, style)))
+
+
+def _kv(label, value, label_width=10):
+    return f"{_dim(_pad(label, label_width))} {_head(value)}"
+
+
+def _bar(fraction, width=12):
+    fraction = max(0.0, min(1.0, fraction or 0.0))
+    filled = int(round(fraction * width))
+    colour = _bad if fraction >= 0.9 else _warn if fraction >= 0.75 else _good
+    return colour("█" * filled) + _dim("░" * (width - filled))
+
+
+def _clear():
+    if sys.stdout.isatty() and os.environ.get("TERM", "") != "dumb":
+        sys.stdout.write("\x1b[H\x1b[2J")
+
+
+_BANNER_ART = [
+    "██╗   ██╗██████╗ ███████╗",
+    "██║   ██║██╔══██╗██╔════╝",
+    "██║   ██║██████╔╝███████╗",
+    "╚██╗ ██╔╝██╔═══╝ ╚════██║",
+    " ╚████╔╝ ██║     ███████║",
+    "  ╚═══╝  ╚═╝     ╚══════╝",
+]
+
+
+def _banner(width=None):
+    width = width or _term_width()
+    if width < 64:
+        rows = [_head("VPS · AUTOSCRIPT"),
+                _dim("premium tunnel panel · Ubuntu 22.04")]
+        return _box("", rows, width, style="double")
+    side = ["", _head("A U T O S C R I P T"),
+            _accent("premium tunnel panel"),
+            _dim("Xray · SSH · OpenVPN · UDP"),
+            _dim("no script password"), ""]
+    rows = []
+    for art, text in zip(_BANNER_ART, side):
+        rows.append("  " + _paint(_pad(art, 27), 1, 36) + "  " + text)
+    return _box("", rows, width, style="double")
+
+
+def _read_kv_file(path, sep=":"):
+    data = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                key, mark, value = line.partition(sep)
+                if mark:
+                    data[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return data
+
+
+def _cpu_model():
+    if "cpu" not in _UI_CACHE:
+        model = _read_kv_file("/proc/cpuinfo").get("model name", "unknown")
+        model = re.sub(r"\(R\)|\(TM\)|Processor|CPU|@.*$", "", model)
+        _UI_CACHE["cpu"] = " ".join(model.split()) or "unknown"
+    return _UI_CACHE["cpu"]
+
+
+def _geo(ip):
+    """City/ISP from a cache file; a stale cache refreshes in the
+    background, so the menu never waits on the network. Set
+    VPS_AUTOSCRIPT_NO_GEO=1 to switch the lookup off entirely."""
+    if not ip or TEST_MODE or os.environ.get("VPS_AUTOSCRIPT_NO_GEO") == "1":
+        return {}
+    path = f"{ETC_DIR}/geo-cache.json"
+    cached = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+    except (OSError, ValueError):
+        cached = {}
+    fresh = (cached.get("ip") == ip
+              and time.time() - cached.get("fetched", 0) < 7 * 86400)
+    if not fresh and not _UI_CACHE.get("geo_started"):
+        _UI_CACHE["geo_started"] = True
+
+        def refresh():
+            try:
+                request = urllib.request.Request(
+                    f"https://ipwho.is/{ip}",
+                    headers={"User-Agent": "vps-autoscript"})
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    data = json.load(response)
+                if data.get("success") is False:
+                    return
+                connection = data.get("connection") or {}
+                atomic_write(path, json.dumps({
+                    "ip": ip, "fetched": int(time.time()),
+                    "city": data.get("city") or "",
+                    "country": data.get("country") or "",
+                    "isp": connection.get("isp") or connection.get("org")
+                    or ""}), 0o644)
+            except Exception:
+                pass  # decoration only; never let it break the menu
+
+        threading.Thread(target=refresh, daemon=True).start()
+    return cached if cached.get("ip") == ip else {}
+
+
+def _cert_days():
+    path = f"{TLS_DIR}/fullchain.pem"
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return None
+    if _UI_CACHE.get("cert_stamp") != stamp:
+        _UI_CACHE["cert_stamp"] = stamp
+        _UI_CACHE["cert_days"] = None
+        if shutil.which("openssl"):
+            try:
+                result = subprocess.run(
+                    ["openssl", "x509", "-in", path, "-noout", "-enddate"],
+                    capture_output=True, text=True, timeout=5)
+                value = result.stdout.strip().partition("=")[2]
+                expiry = datetime.datetime.strptime(
+                    " ".join(value.split()), "%b %d %H:%M:%S %Y %Z")
+                _UI_CACHE["cert_days"] = (
+                    expiry - datetime.datetime.utcnow()).days
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+    return _UI_CACHE.get("cert_days")
+
+
+def _vnstat_totals():
+    """(today rx, today tx, month rx, month tx) or None; one cheap call,
+    cached for half a minute of menu redraws."""
+    if TEST_MODE or not shutil.which("vnstat"):
+        return None
+    if time.time() - _UI_CACHE.get("vnstat_at", 0) < 30:
+        return _UI_CACHE.get("vnstat")
+    totals = None
+    try:
+        result = subprocess.run(["vnstat", "--json"], capture_output=True,
+                                text=True, timeout=3)
+        data = json.loads(result.stdout)
+        today = datetime.date.today()
+        sums = [0, 0, 0, 0]
+        for iface in data.get("interfaces", []):
+            traffic = iface.get("traffic", {})
+            for row in traffic.get("day", traffic.get("days", [])):
+                date = row.get("date", {})
+                if (date.get("year"), date.get("month"), date.get("day")) \
+                        == (today.year, today.month, today.day):
+                    sums[0] += row.get("rx", 0)
+                    sums[1] += row.get("tx", 0)
+            for row in traffic.get("month", traffic.get("months", [])):
+                date = row.get("date", {})
+                if (date.get("year"), date.get("month")) \
+                        == (today.year, today.month):
+                    sums[2] += row.get("rx", 0)
+                    sums[3] += row.get("tx", 0)
+        totals = tuple(sums)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        totals = None
+    _UI_CACHE["vnstat"], _UI_CACHE["vnstat_at"] = totals, time.time()
+    return totals
+
+
+# (label, units that must all be active, units of which any one counts)
+_STATUS_GROUPS = [
+    ("HAProxy", ("haproxy",), ()),
+    ("nginx", ("nginx",), ()),
+    ("Xray", ("xray",), ()),
+    ("SSH", ("ssh",), ()),
+    ("Dropbear", ("dropbear",), ()),
+    ("WebSocket", ("ssh-ws", "ovpn-ws"), ()),
+    ("OpenVPN", ("openvpn-server@server-tcp", "openvpn-server@server-udp"),
+     ()),
+    ("UDP gw", ("vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
+                "vps-autoscript-udpgw@7300"), ()),
+    ("SSH-SSL", (), ("vps-autoscript-stunnel", "stunnel4", "stunnel")),
+    ("SOCKS5", ("danted",), ()),
+    ("Fail2ban", ("fail2ban",), ()),
+    ("vnStat", ("vnstat",), ()),
+]
+
+
+def _service_states():
+    """{label: True/False/None} from ONE systemctl call, not twelve."""
+    if TEST_MODE or not shutil.which("systemctl"):
+        return {label: None for label, _a, _b in _STATUS_GROUPS}
+    if time.time() - _UI_CACHE.get("services_at", 0) < 5:
+        return _UI_CACHE["services"]
+    units = []
+    for _label, required, any_of in _STATUS_GROUPS:
+        units += [u for u in required + any_of if u not in units]
+    active = {}
+    try:
+        result = subprocess.run(["systemctl", "is-active", *units],
+                                capture_output=True, text=True, timeout=5)
+        lines = result.stdout.splitlines()
+        active = {unit: (lines[i].strip() == "active"
+                         if i < len(lines) else False)
+                  for i, unit in enumerate(units)}
+    except (OSError, subprocess.TimeoutExpired):
+        active = {unit: False for unit in units}
+    states = {}
+    for label, required, any_of in _STATUS_GROUPS:
+        states[label] = (all(active.get(u) for u in required)
+                         and (not any_of or any(active.get(u)
+                                                for u in any_of)))
+    _UI_CACHE["services"], _UI_CACHE["services_at"] = states, time.time()
+    return states
+
+
+def _account_counts(state):
+    counts = {"ssh": len(state["ssh"])}
+    for proto in PROTOCOLS:
+        counts[proto] = sum(1 for a in state["xray"]
+                            if a["protocol"] == proto)
+    return counts
+
+
+def _online_count(state):
+    """Cheap online headcount: SSH sessions, OpenVPN status files and the
+    tail of the Xray access log. No API round trips."""
+    try:
+        names = {f"ssh-{name}" for name in ssh_sessions()}
+        names |= {f"ssh-{name}" for _log, name, _addr in openvpn_clients()}
+        labels = {email_label(a) for a in state["xray"] if is_active(a)}
+        seen = parse_access_log(read_access_log_tail(256 * 1024))
+        return len(names) + len(labels & set(seen))
+    except Exception:
+        return 0
+
+
+def _human_uptime():
+    try:
+        with open("/proc/uptime", encoding="utf-8") as fh:
+            seconds = int(float(fh.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return "unknown"
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes = seconds // 60
+    return (f"{days}d {hours}h {minutes}m" if days
+            else f"{hours}h {minutes}m" if hours else f"{minutes}m")
+
+
+def _compact_bytes(n):
+    return (format_bytes(n).replace(" KiB", "K").replace(" MiB", "M")
+            .replace(" GiB", "G").replace(" TiB", "T").replace(" B", "B"))
+
+
+def _dashboard(state, width=None):
+    width = width or _term_width()
+    ip = server_ipv4() or "unknown"
+    geo = _geo(ip if ip != "unknown" else None)
+    place = ", ".join(p for p in (geo.get("city"), geo.get("country")) if p)
+    os_release = _read_kv_file("/etc/os-release", "=")
+    mem = {}
+    for key, value in _read_kv_file("/proc/meminfo").items():
+        try:
+            mem[key] = int(value.split()[0]) * 1024
+        except (ValueError, IndexError):
+            pass
+    ram_total = mem.get("MemTotal", 0)
+    ram_used = ram_total - mem.get("MemAvailable", 0)
+    disk = shutil.disk_usage("/")
+    cert = _cert_days()
+    traffic = _vnstat_totals()
+    now = datetime.datetime.now()
+    left = [
+        ("Domain", state["domain"]),
+        ("IPv4", ip),
+        ("Location", place or "—"),
+        ("ISP", geo.get("isp") or "—"),
+        ("OS", os_release.get("PRETTY_NAME", "unknown")),
+        ("Kernel", os.uname().release),
+        ("Time", now.strftime("%a %d %b %Y · %H:%M")),
+    ]
+    bar_width = 8 if width >= 70 else 12
+    right = [
+        ("CPU", f"{_cpu_model()} ×{os.cpu_count() or 1}"),
+        ("RAM", None),   # bars are built below, they carry colour
+        ("Disk", None),
+        ("Uptime", f"{_human_uptime()} · load {os.getloadavg()[0]:.2f}"),
+        ("Today", f"↓ {format_bytes(traffic[0])}  ↑ "
+                  f"{format_bytes(traffic[1])}" if traffic else "—"),
+        ("Month", f"↓ {format_bytes(traffic[2])}  ↑ "
+                  f"{format_bytes(traffic[3])}" if traffic else "—"),
+        ("Cert", "—" if cert is None else
+         f"{cert} day(s) left" if cert >= 0 else "EXPIRED"),
+    ]
+
+    def render(label, value, room):
+        if label == "RAM":
+            text = (f"{_bar(ram_used / ram_total if ram_total else 0, bar_width)} "
+                    f"{_compact_bytes(ram_used)}/{_compact_bytes(ram_total)}")
+        elif label == "Disk":
+            text = (f"{_bar(disk.used / disk.total if disk.total else 0, bar_width)} "
+                    f"{_compact_bytes(disk.used)}/{_compact_bytes(disk.total)}")
+        elif label == "Cert" and cert is not None and cert < 14:
+            text = _bad(value) if cert < 0 else _warn(value)
+        else:
+            text = _head(_clip(value, max(4, room - 9)))
+        return f"{_dim(_pad(label, 8))} {text}"
+
+    rows = []
+    if width >= 70:
+        column = (width - 6) // 2
+        for (ll, lv), (rl, rv) in zip(left, right):
+            rows.append(_pad(render(ll, lv, column), column) + _dim("│ ")
+                        + render(rl, rv, column))
+    else:
+        rows = [render(label, value, width - 4)
+                for label, value in left + right]
+    lines = _banner(width)
+    lines += _box("SERVER", rows, width)
+
+    states = _service_states()
+    cells = []
+    for label, _req, _any in _STATUS_GROUPS:
+        state_up = states.get(label)
+        dot = (_dim("○") if state_up is None
+               else _good("●") if state_up else _bad("●"))
+        cells.append(f"{dot} {label}")
+    per_row = 4 if width >= 74 else 3 if width >= 58 else 2
+    cell_width = (width - 4) // per_row
+    status_rows = []
+    for i in range(0, len(cells), per_row):
+        status_rows.append("".join(_pad(c, cell_width)
+                                   for c in cells[i:i + per_row]).rstrip())
+    lines += _box("SERVICES", status_rows, width)
+
+    counts = _account_counts(state)
+    labels = (("ssh", "SSH"), ("vmess", "VMess"), ("vless", "VLESS"),
+              ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"))
+    strip = "   ".join(f"{_dim(label)} {_accent(counts[key])}"
+                       for key, label in labels)
+    online_now = _online_count(state)
+    strip += f"   {_dim('Online')} " + (_good(online_now) if online_now
+                                        else _dim(online_now))
+    if _vlen(strip) > width - 4:
+        parts = [f"{label} {counts[key]}" for key, label in labels]
+        parts.append(f"Online {online_now}")
+        strip = textwrap.wrap("  ·  ".join(parts), width - 4)
+    else:
+        strip = [strip]
+    lines += _box("ACCOUNTS", strip, width)
+    return lines
+
+
+def _mini_header(state, title, width=None, note=""):
+    width = width or _term_width()
+    rows = [_head(title) + (_dim(f"   {note}") if note else "")]
+    rows.append(_dim(_clip(f"{state['domain']}  ·  "
+                           f"{server_ipv4() or ''}  ·  "
+                           f"{datetime.datetime.now():%a %d %b · %H:%M}",
+                           width - 4)))
+    return _box("", rows, width, style="double")
+
+
+def _menu_box(title, entries, width=None, back="Back"):
+    """entries: [(label, hint)] numbered from 1, plus 0. Two columns when
+    the terminal is wide enough, one clean column on a phone."""
+    width = width or _term_width()
+    items = [(str(i), label, hint)
+             for i, (label, hint) in enumerate(entries, 1)]
+
+    def cell(number, label, hint, room):
+        text = f"{_num(_pad(number.rjust(2), 2))}  {_head(label)}"
+        if hint and _vlen(text) + 2 + len(hint) <= room:
+            text += _dim(f"  {hint}")
+        return text
+
+    rows = []
+    if width >= 70 and len(items) > 6:
+        column = (width - 6) // 2
+        half = (len(items) + 1) // 2
+        for i in range(half):
+            row = _pad(cell(*items[i], column), column)
+            if i + half < len(items):
+                row += _dim("│ ") + cell(*items[i + half], column)
+            rows.append(row.rstrip())
+    else:
+        rows = [cell(*item, width - 4) for item in items]
+    rows += [None, cell("0", back, "", width - 4)]
+    return _box(title, rows, width)
 
 
 # --------------------------------------------------------------------------
@@ -563,38 +1074,136 @@ def account_line(kind, acct):
     return "  ".join(bits)
 
 
-def show_xray(state, acct):
-    print(account_line(acct["protocol"], acct))
-    print(f"  host {state['domain']}  "
-          f"{'uuid' if acct['protocol'] in ('vmess', 'vless') else 'password'} "
-          f"{acct['secret']}")
-    if acct["protocol"] == "shadowsocks":
-        print(f"  method {SS_METHOD}  (WS links need a client that speaks "
-              f"Shadowsocks over WebSocket; the 8388 link is plain SIP002)")
-    for label, link in links_for(state, acct):
-        print(f"  {label}:\n    {link}")
-    if acct["protocol"] != "shadowsocks":
-        print("  WS also answers on TLS 8443/2096/2087 and HTTP 8080/8880; "
-              "change only the port in the link")
+def _days_left(acct):
+    try:
+        return (datetime.date.fromisoformat(acct["expiry"])
+                - datetime.date.today()).days
+    except (ValueError, KeyError):
+        return None
 
 
-def show_ssh(state, acct, password=None):
+def _status_text(acct):
+    if acct.get("disabled"):
+        return f"DISABLED ({acct.get('disabled_reason') or 'locked'})"
+    return "EXPIRED" if is_expired(acct) else "ACTIVE"
+
+
+def _quota_text(acct):
+    if acct.get("quota_bytes"):
+        percent = 100 * acct.get("used_bytes", 0) / acct["quota_bytes"]
+        return (f"{format_bytes(acct.get('used_bytes', 0))} of "
+                f"{format_bytes(acct['quota_bytes'])} ({percent:.1f}%)")
+    return "unlimited" + (f"  ·  used {format_bytes(acct['used_bytes'])}"
+                          if acct.get("used_bytes") else "")
+
+
+def _expiry_text(acct):
+    days = _days_left(acct)
+    if days is None:
+        return str(acct.get("expiry", "—"))
+    return (f"{acct['expiry']}  ({days} day(s) left)" if days >= 0
+            else f"{acct['expiry']}  ({-days} day(s) ago)")
+
+
+def _detail_rows(pairs, width):
+    rows = []
+    for label, value in pairs:
+        if value is None:
+            rows.append(None)
+            continue
+        room = width - 4 - 15
+        pieces = textwrap.wrap(str(value), max(10, room),
+                               break_long_words=True,
+                               break_on_hyphens=False) or [""]
+        rows.append(f"{_dim(_pad(label, 14))} {_head(pieces[0])}")
+        rows += [" " * 15 + _head(piece) for piece in pieces[1:]]
+    return rows
+
+
+def _print_links(links):
+    for label, link in links:
+        print(f"\n  {_accent('▸')} {_head(label)}")
+        # Deliberately unboxed and unwrapped: a link broken by a frame
+        # is a link a customer cannot copy.
+        print(link)
+
+
+def show_xray(state, acct, created=False):
+    width = _term_width()
+    proto = acct["protocol"]
+    spec = PROTOCOLS[proto]
+    names = {"vmess": "VMESS", "vless": "VLESS", "trojan": "TROJAN",
+             "shadowsocks": "SHADOWSOCKS"}
+    pairs = [
+        ("Username", acct["name"]),
+        ("Domain", state["domain"]),
+        ("UUID" if proto in ("vmess", "vless") else "Password",
+         acct["secret"]),
+    ]
+    if proto == "vmess":
+        pairs.append(("AlterId", "0"))
+    if proto == "shadowsocks":
+        pairs += [("Method", SS_METHOD),
+                  ("Direct", "8388  TCP + UDP  (plain SIP002 link below)")]
+    pairs += [
+        ("Network", "WebSocket" + (" + gRPC" if spec["grpc_service"]
+                                   else "")),
+        ("WS path", spec["path"]),
+    ]
+    if spec["grpc_service"]:
+        pairs.append(("gRPC", f"2053  ·  service {spec['grpc_service']}"))
+    pairs += [
+        ("TLS ports", "443 / 8443 / 2096 / 2087"),
+        ("Plain ports", "80 / 8080 / 8880"),
+        ("Host / SNI", state["domain"]),
+        (None, None),
+        ("Quota", _quota_text(acct)),
+        ("IP limit", str(acct["ip_limit"]) if acct.get("ip_limit")
+         else "unlimited"),
+        ("Expires", _expiry_text(acct)),
+        ("Status", _status_text(acct)),
+    ]
+    title = (f"{names[proto]} ACCOUNT" + (" CREATED" if created else ""))
+    _print_box(title, _detail_rows(pairs, width), width, style="double")
+    _print_links(links_for(state, acct))
+    print(_dim("\n  WS links also answer on the other TLS/plain ports "
+               "above — change only the port."))
+    if proto == "shadowsocks":
+        print(_dim("  WS links need a client that speaks Shadowsocks over "
+                   "WebSocket; 8388 works everywhere."))
+
+
+def show_ssh(state, acct, password=None, created=False):
+    width = _term_width()
     domain = state["domain"]
-    print(account_line("ssh", acct))
-    print(f"  host {domain}  user {acct['name']}"
-          + (f"  password {password}" if password else
-             "  (password is not stored; it was shown once at creation)"))
-    print("  OpenSSH 22/2222/2223, Dropbear 109/143, SSH over SSL "
-          "(stunnel) 445/777")
-    print(f"  SSH-WS TLS 443/8443/2096/2087 path /ssh-ws, "
-          f"plain 80/8080/8880 path /ssh-ws, Host {domain}")
-    print("  OpenVPN TCP/UDP 1194 (same username/password), "
-          "OpenVPN-WS path /ovpn-ws")
-    print("  badvpn-udpgw 127.0.0.1:7100/7200/7300 (through the tunnel)")
-    print("  SOCKS5 (dante) 1080, same username/password")
+    pairs = [
+        ("Username", acct["name"]),
+        ("Password", password or "not stored — shown once at creation"),
+        ("Domain", domain),
+        ("IPv4", server_ipv4() or "—"),
+        (None, None),
+        ("OpenSSH", "22 / 2222 / 2223"),
+        ("Dropbear", "109 / 143"),
+        ("SSH-SSL", "445 / 777  (stunnel)"),
+        ("SSH-WS TLS", "443 / 8443 / 2096 / 2087"),
+        ("SSH-WS plain", "80 / 8080 / 8880"),
+        ("WS path", "/ssh-ws"),
+        ("Host / SNI", domain),
+        ("OpenVPN", "TCP + UDP 1194  ·  WS path /ovpn-ws"),
+        ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300  (in tunnel)"),
+        ("SOCKS5", "1080  (same username/password)"),
+        (None, None),
+        ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
+         else "unlimited"),
+        ("Expires", _expiry_text(acct)),
+        ("Status", _status_text(acct)),
+    ]
+    _print_box("SSH / OPENVPN ACCOUNT" + (" CREATED" if created else ""),
+               _detail_rows(pairs, width), width, style="double")
     url = download_url(state)
     if url:
-        print(f"  client files: {url}")
+        print(f"\n  {_accent('▸')} {_head('OpenVPN client files')}")
+        print(url)
 
 
 def show_account(state, kind, name):
@@ -603,18 +1212,59 @@ def show_account(state, kind, name):
     show_ssh(state, acct) if kind == "ssh" else show_xray(state, acct)
 
 
+def _member_rows(state, kind=None):
+    rows = []
+    if kind in (None, "ssh"):
+        rows += [("ssh", a) for a in state["ssh"]]
+    rows += [(a["protocol"], a) for a in state["xray"]
+             if kind is None or a["protocol"] == kind]
+    return rows
+
+
+def member_list(state, kind=None):
+    width = _term_width()
+    rows = _member_rows(state, kind)
+    title = f"{(kind or 'ALL').upper()} MEMBERS · {len(rows)}"
+    if not rows:
+        _print_box(title, [_dim("no accounts yet")], width)
+        return
+    wide = width >= 70
+    lines = []
+    if wide:
+        lines.append(_dim(f"{'TYPE':<13}{'USERNAME':<18}{'EXPIRES':<12}"
+                          f"{'USED / QUOTA':<20}STATUS"))
+        lines.append(None)
+    for label, acct in rows:
+        status = _status_text(acct)
+        painted = (_good(status) if status == "ACTIVE"
+                       else _bad(_clip(status, 13)))
+        if wide:
+            quota = ("—" if label == "ssh" else
+                     f"{_compact_bytes(acct.get('used_bytes', 0))}"
+                     + (f"/{_compact_bytes(acct['quota_bytes'])}"
+                        if acct.get("quota_bytes") else " / ∞"))
+            lines.append(f"{_accent(_pad(label, 13))}"
+                         f"{_head(_pad(_clip(acct['name'], 17), 18))}"
+                         f"{acct['expiry']:<12}{quota:<20}{painted}")
+        else:
+            lines.append(f"{_accent(label)} {_head(acct['name'])}")
+            lines.append(_dim(f"  expires {acct['expiry']} · {status}"))
+    _print_box(title, lines, width)
+
+
 def list_accounts(state, brief=False):
-    print(f"domain: {state['domain']}")
+    if brief:
+        member_list(state)
+        return
     if not state["ssh"] and not state["xray"]:
         print("no accounts yet")
         return
     for acct in state["ssh"]:
-        print(account_line("ssh", acct)) if brief else show_ssh(state, acct)
+        show_ssh(state, acct)
+        print()
     for acct in state["xray"]:
-        if brief:
-            print(account_line(acct["protocol"], acct))
-        else:
-            show_xray(state, acct)
+        show_xray(state, acct)
+        print()
 
 
 # --------------------------------------------------------------------------
@@ -634,7 +1284,7 @@ def add_xray(state, proto, name, days, quota_gb=0, ip_limit=0):
     state["xray"].append(acct)
     save_state(state)
     render_xray(state)
-    show_xray(state, acct)
+    show_xray(state, acct, created=True)
     notify(state, f"new {proto} account {name}, expires {acct['expiry']}")
     return acct
 
@@ -660,7 +1310,7 @@ def add_ssh(state, name, days, password=None, ip_limit=0):
             **new_account_fields(0, ip_limit)}
     state["ssh"].append(acct)
     save_state(state)
-    show_ssh(state, acct, password)
+    show_ssh(state, acct, password, created=True)
     notify(state, f"new ssh account {name}, expires {expiry}")
     return acct
 
@@ -2435,153 +3085,318 @@ def udp_status():
 # --------------------------------------------------------------------------
 
 def _ask(label, default=None):
-    answer = input(f"{label}" + (f" [{default}]" if default is not None
-                                 else "") + ": ").strip()
+    hint = f" {_dim(f'[{default}]')}" if default is not None else ""
+    answer = input(f"  {_accent('›')} {label}{hint}: ").strip()
     return answer or ("" if default is None else str(default))
 
 
 def _ask_int(label, default=None):
-    return int(_ask(label, default))
+    while True:
+        answer = _ask(label, default)
+        try:
+            return int(answer)
+        except ValueError:
+            print(_warn(f"  {answer!r} is not a whole number — try again"))
+
+
+def _ask_float(label, default=0):
+    while True:
+        answer = _ask(label, default)
+        try:
+            return float(answer)
+        except ValueError:
+            print(_warn(f"  {answer!r} is not a number — try again"))
 
 
 def _ask_float_or_none(label):
-    answer = _ask(label + " (blank = leave alone, 0 = unlimited)")
-    return None if answer == "" else float(answer)
+    while True:
+        answer = _ask(label + " (blank = leave alone, 0 = unlimited)")
+        if answer == "":
+            return None
+        try:
+            return float(answer)
+        except ValueError:
+            print(_warn(f"  {answer!r} is not a number — try again"))
 
 
 def _ask_kind(label="kind (ssh/vmess/vless/trojan/shadowsocks)"):
     return normalize_kind(_ask(label))
 
 
-def _check_login_prompt(state):
-    kind = _ask("kind (ssh/vmess/vless/trojan/shadowsocks, blank = all)")
-    online(state, normalize_kind(kind) if kind else None)
+def _pause():
+    try:
+        input(_dim("\n  press Enter to return "))
+    except EOFError:
+        raise
+    except KeyboardInterrupt:
+        print()
 
 
-def _speed_prompt(state):
-    action = _ask("set/clear/status", "status").lower()
-    limit_speed(state, action,
-                float(_ask("Mbit/s")) if action == "set" else None)
+def _run_action(fn):
+    """Run one menu action; errors become a tidy line, never a crash."""
+    print()
+    try:
+        fn()
+    except (ManageError, ValueError, OSError,
+            subprocess.CalledProcessError) as exc:
+        print(f"  {_bad('✗')} {exc}")
+    except KeyboardInterrupt:
+        print(_warn("\n  cancelled"))
+    _pause()
 
 
-def interactive(state):
-    def add_xray_prompt():
-        add_xray(state, _ask_kind("protocol (vmess/vless/trojan/shadowsocks)"),
-                 _ask("name"), _ask_int("days", 30),
-                 quota_gb=float(_ask("quota GB (0 = unlimited)", 0)),
-                 ip_limit=_ask_int("IP limit (0 = unlimited)", 0))
+def _choose(entries):
+    """A validated menu choice, or None for 0. EOF leaves the menu."""
+    while True:
+        try:
+            choice = input(f"\n  {_accent('›')} Select "
+                           f"{_dim(f'[0-{len(entries)}]')}: ").strip()
+        except KeyboardInterrupt:
+            print()
+            return None
+        if choice == "0":
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(entries):
+            return int(choice) - 1
+        print(_warn(f"  {choice!r} is not on this menu — "
+                    f"pick 0 to {len(entries)}"))
 
-    def trial_prompt():
-        kind = _ask_kind()
-        trial(state, kind, _ask_int("days", 1),
-              quota_gb=0 if kind == "ssh" else float(
-                  _ask("quota GB (0 = unlimited)", 0)),
-              ip_limit=_ask_int("IP/session limit (0 = unlimited)", 0))
 
-    def limits_prompt():
-        kind, name = _ask_kind(), _ask("name")
-        quota = None if kind == "ssh" else _ask_float_or_none("quota GB")
-        limit = _ask_float_or_none("IP/session limit")
+def _submenu(state, title, entries, note=""):
+    """entries: [(label, hint, fn)]. Loops until 0 or EOF."""
+    while True:
+        _clear()
+        width = _term_width()
+        print("\n".join(_mini_header(state, title, width, note)))
+        print("\n".join(_menu_box(
+            "MENU", [(label, hint) for label, hint, _fn in entries], width)))
+        index = _choose(entries)
+        if index is None:
+            return
+        _run_action(entries[index][2])
+
+
+_PROTO_TITLES = {"ssh": "SSH", "vmess": "VMESS", "vless": "VLESS",
+                 "trojan": "TROJAN", "shadowsocks": "SHADOWSOCKS"}
+
+
+def _protocol_menu(state, kind):
+    title = _PROTO_TITLES[kind]
+    is_ssh = kind == "ssh"
+    limit_label = "session limit" if is_ssh else "IP limit"
+
+    def create():
+        name = _ask("username")
+        days = _ask_int("days", 30)
+        if is_ssh:
+            add_ssh(state, name, days,
+                    ip_limit=_ask_int(f"{limit_label} (0 = unlimited)", 0))
+        else:
+            add_xray(state, kind, name, days,
+                     quota_gb=_ask_float("quota GB (0 = unlimited)", 0),
+                     ip_limit=_ask_int("IP limit (0 = unlimited)", 0))
+
+    def make_trial():
+        days = _ask_int("days", 1)
+        trial(state, kind, days,
+              quota_gb=0 if is_ssh else _ask_float(
+                  "quota GB (0 = unlimited)", 0),
+              ip_limit=_ask_int(f"{limit_label} (0 = unlimited)", 0))
+
+    def limits():
+        name = _ask("username")
+        quota = None if is_ssh else _ask_float_or_none("quota GB")
+        limit = _ask_float_or_none(limit_label)
         set_limits(state, kind, name, quota_gb=quota,
                    ip_limit=None if limit is None else int(limit))
 
+    entries = [
+        ("Create account", "", create),
+        ("Trial account", "random name", make_trial),
+        ("Renew account", "", lambda: renew(
+            state, kind, _ask("username"), _ask_int("extra days", 30),
+            reset_usage=_ask("reset usage? (y/N)").lower() == "y")),
+        ("Delete account", "", lambda: delete(state, kind,
+                                              _ask("username"))),
+        ("Check login", "online now", lambda: online(state, kind)),
+        ("Member list", "", lambda: member_list(state, kind)),
+        ("Show account", "links" if not is_ssh else "details",
+         lambda: show_account(state, kind, _ask("username"))),
+        ("Set quota / limit" if not is_ssh else "Set session limit", "",
+         limits),
+        ("Check quota / limits", "",
+         lambda: check_limit_report(state, kind)),
+        ("Lock account", "", lambda: lock(state, kind, _ask("username"))),
+        ("Unlock account", "", lambda: unlock(
+            state, kind, _ask("username"),
+            reset_usage=_ask("reset usage too? (y/N)").lower() == "y")),
+        ("Kick user", "drop sessions",
+         lambda: kick(state, kind, _ask("username (blank = all)") or None)),
+        ("Expired accounts", "", lambda: expired_report(state)),
+    ]
+    count = _account_counts(state)[kind]
+    _submenu(state, f"{title} MENU", entries,
+             note=f"{count} account(s)")
+
+
+def _openvpn_menu(state):
+    def client_files():
+        url = download_url(state)
+        print(f"  OpenVPN client files:\n{url}" if url else
+              "  no download token on this server yet")
+
+    entries = [
+        ("Create SSH/OpenVPN account", "", lambda: add_ssh(
+            state, _ask("username"), _ask_int("days", 30),
+            ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
+        ("Trial account", "", lambda: trial(
+            state, "ssh", _ask_int("days", 1),
+            ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
+        ("Renew account", "", lambda: renew(
+            state, "ssh", _ask("username"), _ask_int("extra days", 30))),
+        ("Delete account", "", lambda: delete(state, "ssh",
+                                              _ask("username"))),
+        ("Check login", "SSH + OpenVPN", lambda: online(state, "ssh")),
+        ("Member list", "", lambda: member_list(state, "ssh")),
+        ("Client files", ".ovpn downloads", client_files),
+        ("UDP status", "7100/7200/7300", udp_status),
+        ("Ports", "", ports_report),
+        ("SlowDNS status", "", lambda: slowdns(state, "status")),
+        ("SlowDNS setup", "needs NS records",
+         lambda: slowdns(state, "setup")),
+        ("Restart services", "", restart_services),
+    ]
+    _submenu(state, "OPENVPN & UDP MENU", entries,
+             note="TCP/UDP 1194 · udpgw · SlowDNS")
+
+
+def _accounts_menu(state):
+    entries = [
+        ("Member list", "every protocol", lambda: member_list(state)),
+        ("All accounts + links", "", lambda: list_accounts(state)),
+        ("Show one account", "", lambda: show_account(
+            state, _ask_kind(), _ask("username"))),
+        ("Who is online", "", lambda: online(state)),
+        ("Check quota / limits", "", lambda: check_limit_report(state)),
+        ("Expired / expiring", "", lambda: expired_report(state)),
+        ("Remove expired", "", lambda: prune(state)),
+        ("Enforce limits now", "quota + IP", lambda: enforce(state)),
+        ("Kick online users", "", lambda: kick(
+            state, _ask("kind or all", "all"),
+            _ask("username (blank = all)") or None)),
+        ("Autokill multi-login", "", lambda: autokill_settings(
+            _ask("enable/disable/status", "status").lower())),
+    ]
+    _submenu(state, "ALL ACCOUNTS", entries)
+
+
+def _system_menu(state):
     def reboot_prompt():
         action = _ask("enable/disable/status", "status").lower()
         reboot_settings(action, _ask("time HH:MM (blank = unit default)")
                         or None if action == "enable" else None)
 
+    def speed_prompt():
+        action = _ask("set/clear/status", "status").lower()
+        limit_speed(state, action,
+                    _ask_float("Mbit/s", 0) if action == "set" else None)
+
     def uninstall_prompt():
-        print("This deletes every account, the state and this project's "
-              "configs and units. Packages and root SSH stay.")
+        print("  This deletes every account, the state and this project's")
+        print("  configs and units. Packages and root SSH stay.")
         if _ask("type DELETE to go ahead") == "DELETE":
             uninstall(state, yes=True)
             raise SystemExit(0)
-        print("cancelled")
+        print("  cancelled")
 
-    actions = [
-        ("List accounts and links", lambda: list_accounts(state)),
-        ("List accounts (brief)", lambda: list_accounts(state, brief=True)),
-        ("Show one account", lambda: show_account(state, _ask_kind(),
-                                                  _ask("name"))),
-        ("Add SSH/OpenVPN account", lambda: add_ssh(
-            state, _ask("username"), _ask_int("days", 30),
-            ip_limit=_ask_int("session limit (0 = unlimited)", 0))),
-        ("Add Xray account", add_xray_prompt),
-        ("Trial account", trial_prompt),
-        ("Delete account", lambda: delete(state, _ask_kind(), _ask("name"))),
-        ("Renew account", lambda: renew(
-            state, _ask_kind(), _ask("name"), _ask_int("extra days", 30),
-            reset_usage=_ask("reset usage? (y/N)").lower() == "y")),
-        ("Set quota / IP limit", limits_prompt),
-        ("Unlock disabled account", lambda: unlock(
-            state, _ask_kind(), _ask("name"),
-            reset_usage=_ask("reset usage too? (y/N)").lower() == "y")),
-        ("Who is online", lambda: online(state)),
-        ("Service status", service_status),
-        ("System information", lambda: system_info(state)),
-        ("Restart services", restart_services),
-        ("Remove expired accounts", lambda: prune(state)),
-        ("Enforce quotas and limits now", lambda: enforce(state)),
-        ("Renew TLS certificate", lambda: cert_renew(state)),
-        ("Change domain", lambda: change_domain(state, _ask("new domain"))),
-        ("Backup", lambda: backup(state, _ask("path (blank = /root/...)")
-                                   or None)),
-        ("Restore backup", lambda: state.update(restore(_ask("backup path")))),
-        ("Daily reboot settings", reboot_prompt),
-        ("Set up Telegram bot", lambda: setup_telegram()),
-        ("Check login (one kind or all)", lambda: _check_login_prompt(state)),
-        ("Check quota / limits", lambda: check_limit_report(state)),
-        ("Expired and expiring accounts", lambda: expired_report(state)),
-        ("Ports", ports_report),
-        ("Bandwidth (vnstat)", bandwidth),
-        ("Speed test", lambda: speedtest()),
-        ("Lock account", lambda: lock(state, _ask_kind(), _ask("name"))),
-        ("Kick online users", lambda: kick(
-            state, _ask("kind or all", "all"), _ask("name (blank = all)") or None)),
-        ("Speed limit", lambda: _speed_prompt(state)),
-        ("Fix TLS certificate", lambda: fix_cert(state)),
-        ("Clear cache", clear_cache),
-        ("Clear logs", clear_logs),
-        ("Autobackup settings", lambda: autobackup_settings(
-            state, _ask("enable/disable/status", "status").lower())),
-        ("Rclone backup", lambda: rclone_backup(
-            state, _ask("remote name:path (blank = stored)") or None)),
-        ("Autokill multi-login", lambda: autokill_settings(
+    entries = [
+        ("Service status", "", service_status),
+        ("Restart services", "", restart_services),
+        ("Ports", "", ports_report),
+        ("System information", "", lambda: system_info(state)),
+        ("Bandwidth", "vnstat", bandwidth),
+        ("Speed test", "", lambda: speedtest()),
+        ("Change domain", "", lambda: change_domain(
+            state, _ask("new domain"))),
+        ("Fix TLS certificate", "", lambda: fix_cert(state)),
+        ("Renew TLS certificate", "", lambda: cert_renew(state)),
+        ("Cloudflare DNS", "your token", lambda: cloudflare_dns(state)),
+        ("Clear cache", "", clear_cache),
+        ("Clear logs", "", clear_logs),
+        ("Speed limit", "tc", speed_prompt),
+        ("Daily reboot", "", reboot_prompt),
+        ("Autokill multi-login", "", lambda: autokill_settings(
             _ask("enable/disable/status", "status").lower())),
-        ("Telegram bot start/stop/restart/status/remove", lambda: bot_control(
-            _ask("start/stop/restart/status/remove", "status").lower())),
-        ("Telegram notifications", lambda: bot_notification(
-            state, _ask("enable/disable/status", "status").lower())),
-        ("Cloudflare DNS record", lambda: cloudflare_dns(state)),
-        ("SlowDNS setup/status", lambda: slowdns(
+        ("SlowDNS", "status/setup", lambda: slowdns(
             state, _ask("setup/status", "status").lower())),
-        ("UDP status", udp_status),
-        ("Update script", lambda: update_script(
-            state, yes=_ask("download only, or type RUN to install") == "RUN")),
-        ("Uninstall vps-autoscript", uninstall_prompt),
+        ("Update script", "from GitHub", lambda: update_script(
+            state, yes=_ask("download only, or type RUN to install")
+            == "RUN")),
+        ("Uninstall", "danger", uninstall_prompt),
+    ]
+    _submenu(state, "SYSTEM & TOOLS", entries)
+
+
+def _backup_menu(state):
+    entries = [
+        ("Backup now", "", lambda: backup(
+            state, _ask("path (blank = /root/...)") or None)),
+        ("Restore backup", "", lambda: state.update(
+            restore(_ask("backup path")))),
+        ("Dated backup", "rotated", lambda: auto_backup(state)),
+        ("Autobackup settings", "", lambda: autobackup_settings(
+            state, _ask("enable/disable/status", "status").lower())),
+        ("Rclone backup", "", lambda: rclone_backup(
+            state, _ask("remote name:path (blank = stored)") or None)),
+    ]
+    _submenu(state, "BACKUP & RESTORE", entries)
+
+
+def _telegram_menu(state):
+    entries = [
+        ("Set up bot", "your token", lambda: setup_telegram()),
+        ("Bot status", "", lambda: bot_control("status")),
+        ("Start bot", "", lambda: bot_control("start")),
+        ("Stop bot", "", lambda: bot_control("stop")),
+        ("Restart bot", "", lambda: bot_control("restart")),
+        ("Notifications", "", lambda: bot_notification(
+            state, _ask("enable/disable/status", "status").lower())),
+        ("Remove bot", "", lambda: bot_control("remove")),
+    ]
+    _submenu(state, "TELEGRAM BOT", entries,
+             note="admin-only · your own token")
+
+
+def interactive(state):
+    menus = [
+        ("SSH", "22 · WS · SSL", lambda: _protocol_menu(state, "ssh")),
+        ("VMess", "WS · gRPC", lambda: _protocol_menu(state, "vmess")),
+        ("VLESS", "WS · gRPC", lambda: _protocol_menu(state, "vless")),
+        ("Trojan", "WS · gRPC", lambda: _protocol_menu(state, "trojan")),
+        ("Shadowsocks", "WS · 8388",
+         lambda: _protocol_menu(state, "shadowsocks")),
+        ("OpenVPN & UDP", "1194 · udpgw", lambda: _openvpn_menu(state)),
+        ("All Accounts", "online · quota", lambda: _accounts_menu(state)),
+        ("System & Tools", "ports · cert", lambda: _system_menu(state)),
+        ("Backup & Restore", "rclone", lambda: _backup_menu(state)),
+        ("Telegram Bot", "panel", lambda: _telegram_menu(state)),
     ]
     while True:
-        print(f"\nvps-autoscript  ({state['domain']})")
-        for i, (label, _fn) in enumerate(actions, 1):
-            print(f" {i:2}) {label}")
-        print("  0) Exit")
+        _clear()
+        width = _term_width()
+        print("\n".join(_dashboard(state, width)))
+        print("\n".join(_menu_box(
+            "MAIN MENU", [(label, hint) for label, hint, _fn in menus],
+            width, back="Exit")))
         try:
-            choice = input("choice: ").strip()
-        except (EOFError, KeyboardInterrupt):
+            index = _choose(menus)
+            if index is None:
+                print(_dim("\n  bye — run  menu  any time to come back"))
+                return
+            menus[index][2]()
+        except EOFError:
             print()
             return
-        if choice == "0":
-            return
-        if choice.isdigit() and 1 <= int(choice) <= len(actions):
-            try:
-                actions[int(choice) - 1][1]()
-            except (ManageError, ValueError, OSError,
-                    subprocess.CalledProcessError) as exc:
-                print(f"error: {exc}")
-            except (EOFError, KeyboardInterrupt):
-                print("\ncancelled")
-        else:
-            print("not a valid choice")
 
 
 # --------------------------------------------------------------------------

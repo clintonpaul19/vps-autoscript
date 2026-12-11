@@ -110,7 +110,17 @@ helpers are covered by the menu, `system-info` and `ports`.
 
 ## Accounts and limits
 
-`menu` is a numbered interactive menu; everything is also a subcommand,
+`menu` opens a dashboard — domain/IP/location, OS and kernel, CPU, RAM
+and disk bars, uptime, vnStat traffic today and this month, certificate
+days left, live service lights and account counts — over boxed,
+colourised submenus for SSH, VMess, VLESS, Trojan, Shadowsocks,
+OpenVPN/UDP, accounts, system tools, backup and Telegram. Account
+creation prints a screenshot-ready card with every port, path, link,
+quota and expiry; links are left unwrapped so they copy cleanly. It fits
+80 columns down to phone SSH widths, honours `NO_COLOR`, and caches slow
+lookups (city/ISP refreshes in the background at most weekly;
+`VPS_AUTOSCRIPT_NO_GEO=1` switches it off). Everything is also a
+subcommand,
 e.g. `menu add-xray vless alice 30 --quota-gb 100 --ip-limit 2`,
 `menu add-ssh bob 30`, `menu trial vmess`, `menu check-limit`.
 Quota is cumulative across Xray restarts (delta accounting); over-quota,
