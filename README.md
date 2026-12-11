@@ -144,6 +144,15 @@ Hysteria2 on UDP 53 works without these records.
 - A carrier can still block UDP or check that port 53 is real DNS.
   DNSTT is the route that is actually DNS. It is slow, like all DNS tunnels.
 
+## Support
+
+Free forever. If it saved you money, a tip helps keep it maintained:
+
+- **Binance ID:** `383887370`
+- **Plasma:** `@clin`
+
+A star ⭐ and a test report help just as much.
+
 ## Licence
 
 Copyright (C) 2026 techclin
