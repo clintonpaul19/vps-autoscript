@@ -1,6 +1,6 @@
 # vps-autoscript
 
-A full tunnel server for **Ubuntu 22.04 or 24.04 (x86_64)** — Xray, SSH, Hysteria2,
+A full tunnel server for **Ubuntu 22.04, 24.04 or 26.04 (x86_64)** — Xray, SSH, Hysteria2,
 DNSTT and OpenVPN, all managed from one simple menu.
 
 No script password. No licence check. All the code is in this repo, so you
@@ -92,7 +92,7 @@ login, member list, quota and limits, lock, kick, expired accounts.
 
 ## What you need
 
-- A fresh VPS with **Ubuntu 22.04 or 24.04, x86_64**
+- A fresh VPS with **Ubuntu 22.04, 24.04 or 26.04, x86_64**
 - Root access
 - A domain already pointed to the VPS IP (an `A` record)
 
@@ -203,4 +203,4 @@ in this repo.
 `vps autoscript` · `xray` · `vmess` · `vless` · `trojan` · `shadowsocks` ·
 `hysteria2` · `dnstt` · `dns tunnel` · `slowdns` · `ssh websocket` ·
 `ssh payload` · `ssh tunnel` · `openvpn` · `udp gateway` · `port hopping` ·
-`telegram panel` · `ubuntu 22.04` · `ubuntu 24.04` · `free autoscript` · `no password`
+`telegram panel` · `ubuntu 22.04` · `ubuntu 24.04` · `ubuntu 26.04` · `free autoscript` · `no password`
