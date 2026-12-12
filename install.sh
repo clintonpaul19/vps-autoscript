@@ -49,9 +49,9 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/vps-a
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py or udp53_mux.py changes.
-MANAGE_SHA256="e02aae0eb3501baf819edd9ec9577cfe4bf0584e8dce6c9f98e5f7b3316e2b97"
+MANAGE_SHA256="49cda639ff25d492bd5bbd09f37139c9138b3d6748676990d48ac22fe3cdc4b2"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="b0db9e6a0c8d382ac8f6ce2f674b6d3182ee895ae4f030ef895fa46cb0868b0c"
+TELEGRAM_SHA256="9ca1a03663e975a6274a76d7f56295e172564685c058aae71dea02f3f920250f"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 
